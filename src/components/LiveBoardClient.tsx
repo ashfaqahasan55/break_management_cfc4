@@ -383,6 +383,38 @@ export function LiveBoardClient({
     }
   }
 
+  async function handleUndoGoneHome(member: ExtendedShiftMember) {
+    setErrorBanner(null);
+    setStatusBanner(null);
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — undo NOT saved.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data: updated, error } = await supabase
+        .from("shift_members")
+        .update({ gone_at: null, version: member.version + 1 })
+        .eq("id", member.id)
+        .eq("version", member.version)
+        .select("id")
+        .maybeSingle();
+
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      if (!updated) {
+        setErrorBanner("Updated on another device. Refreshing…");
+      } else {
+        setStatusBanner(`${member.employee.username} restored from Gone home.`);
+      }
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleBreakScan(rawInput?: string) {
     const raw = (rawInput ?? scanInputRef.current?.value ?? scanValue).trim().toUpperCase();
     setScanValue("");
@@ -441,8 +473,91 @@ export function LiveBoardClient({
         setErrorBanner(`${raw} is already out on Break ${outBreak.breakNo}.`);
         playScanTone("duplicate", soundEnabled);
       } else if (!nextUnstarted) {
-        setErrorBanner(`${raw} has no remaining unstarted break assigned.`);
-        playScanTone("duplicate", soundEnabled);
+        // Auto-assign an unbooked member on-the-fly so forgotten break assignments never block scanning
+        const targetBreakNo: 1 | 2 | null = !row.firstBreak
+          ? 1
+          : !row.secondBreak && row.member.shift_type.toLowerCase() !== "10pm" && row.member.shift_type.toLowerCase() !== "infill"
+          ? 2
+          : null;
+
+        if (!targetBreakNo) {
+          setErrorBanner(`${raw} has already used all breaks for their shift.`);
+          playScanTone("duplicate", soundEnabled);
+          requestAnimationFrame(() => scanInputRef.current?.focus());
+          return;
+        }
+
+        let availableSlots = slots;
+        if (availableSlots.length === 0 && shift) {
+          const { data: ensuredSlots } = await supabase.rpc("ensure_break_slots", {
+            p_shift_id: shift.id,
+            p_chamber_id: selectedChamberId,
+          });
+          if (ensuredSlots) {
+            availableSlots = ensuredSlots as BreakSlotRow[];
+            setSlots(availableSlots);
+          }
+        }
+
+        let chosenSlot: BreakSlotRow | undefined;
+        if (slotFilter !== "all") {
+          const targetSlot = slotOptions.find((o) => o.value === slotFilter);
+          if (targetSlot) {
+            chosenSlot = availableSlots.find(
+              (s) => s.break_no === targetSlot.breakNo && s.starts_at === targetSlot.startsAt
+            );
+          }
+        }
+        if (!chosenSlot) {
+          const nowMs = Date.now();
+          chosenSlot = availableSlots
+            .filter((s) => s.break_no === targetBreakNo)
+            .sort(
+              (a, b) =>
+                Math.abs(new Date(a.starts_at).getTime() - nowMs) -
+                Math.abs(new Date(b.starts_at).getTime() - nowMs)
+            )[0];
+        }
+
+        if (!chosenSlot) {
+          setErrorBanner(`${raw} has no break slot configured for Break ${targetBreakNo}.`);
+          playScanTone("duplicate", soundEnabled);
+          requestAnimationFrame(() => scanInputRef.current?.focus());
+          return;
+        }
+
+        setSaving(true);
+        try {
+          const { data: assignRes, error: assignErr } = await supabase.rpc("override_assignment", {
+            p_shift_member_id: row.member.id,
+            p_expected_version: row.member.version,
+            p_break_no: chosenSlot.break_no,
+            p_slot_id: chosenSlot.id,
+            p_source: "manual",
+            p_reason: "Auto-assigned on Live Board scan",
+            p_request_id: makeRequestId("live_auto_assign"),
+          });
+          if (assignErr) {
+            setErrorBanner(assignErr.message);
+            playScanTone("invalid", soundEnabled);
+            return;
+          }
+          const assignPayload = assignRes as { status: string; message?: string };
+          if (assignPayload.status === "conflict") {
+            setErrorBanner(assignPayload.message ?? "Updated on another device. Refreshing…");
+            await loadData();
+            return;
+          }
+
+          const updatedMember = { ...row.member, version: row.member.version + 1 };
+          await runAction(updatedMember, "started", chosenSlot.break_no as 1 | 2);
+          playScanTone("success", soundEnabled);
+          setStatusBanner(
+            `${raw} was unbooked — auto-assigned to B${chosenSlot.break_no} (${formatLondonTime(chosenSlot.starts_at)}) and scanned OUT.`
+          );
+        } finally {
+          setSaving(false);
+        }
       } else {
         // If manager locked the scanner to a specific slot (e.g. 21:00), block wrong-slot scans
         if (slotFilter !== "all") {
@@ -1114,7 +1229,7 @@ export function LiveBoardClient({
                                 <Clock className="h-3 w-3" /> OT 06:00 (+20m)
                               </button>
                             )}
-                            {!r.member.gone_at && (
+                            {!r.member.gone_at ? (
                               <>
                                 <button
                                   type="button"
@@ -1131,6 +1246,15 @@ export function LiveBoardClient({
                                   <LogOut className="h-3 w-3" /> Gone
                                 </button>
                               </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleUndoGoneHome(r.member)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                              >
+                                Undo gone
+                              </button>
                             )}
                           </div>
                         </td>
@@ -1247,7 +1371,7 @@ export function LiveBoardClient({
               rows={6}
               value={stationPasteText}
               onChange={(e) => setStationPasteText(e.target.value)}
-              placeholder={"KAURA20\t\tAZ02B04 (Left)\na.pillai5\t\tAZ02B05 (Left)"}
+              placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)"}
               className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
             />
             {stationDiffPreview && (

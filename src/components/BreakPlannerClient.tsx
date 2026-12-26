@@ -4,16 +4,19 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeftRight,
+  ArrowUpDown,
   CheckCircle2,
   Clock,
   Printer,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Upload,
   Users,
   XCircle,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { computeStationDiff, parseGoogleSheetStations } from "@/lib/station-paste-parser";
 import {
   detectClockChangeNight,
   formatLondonTime,
@@ -114,8 +117,26 @@ export function BreakPlannerClient({
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [editingSlotTime, setEditingSlotTime] = useState("");
   const [activeTab, setActiveTab] = useState<"plan" | "rules">("plan");
+type QuickPrefValue = SlotPosition | "early" | "late" | null;
+
+function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): boolean {
+  if (pref === null || pos === null) return true;
+  if (pref === "early") return pos === 1 || pos === 2;
+  if (pref === "late") return pos === 3 || pos === 4 || pos === 5;
+  return pos === pref;
+}
+
   const [searchQuery, setSearchQuery] = useState("");
+  const [slotFilter, setSlotFilter] = useState<string>("all");
+  const [earlyLatePrefs, setEarlyLatePrefs] = useState<Record<string, "early" | "late">>({});
+  const [sortBy, setSortBy] = useState<
+    "default" | "station_asc" | "station_desc" | "new_station_asc" | "username_asc"
+  >("default");
   const [pairBreaks, setPairBreaks] = useState(true);
+  const [showStationModal, setShowStationModal] = useState(false);
+  const [stationPasteText, setStationPasteText] = useState("");
+  const [showSwapsModal, setShowSwapsModal] = useState(false);
+  const [showAllSwapCandidates, setShowAllSwapCandidates] = useState(false);
 
   // Rules form states
   const [prefEmpId, setPrefEmpId] = useState("");
@@ -327,16 +348,175 @@ export function BreakPlannerClient({
     [members]
   );
 
+  const earlyLateStorageKey = `bp_early_late_${shiftDate}_${selectedChamberId}`;
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(earlyLateStorageKey);
+      setEarlyLatePrefs(raw ? (JSON.parse(raw) as Record<string, "early" | "late">) : {});
+    } catch {
+      setEarlyLatePrefs({});
+    }
+  }, [earlyLateStorageKey]);
+
+  const getEffectivePref = useCallback(
+    (employeeId: string): QuickPrefValue => {
+      const el = earlyLatePrefs[employeeId];
+      if (el) return el;
+      const dbPref = preferences.find((p) => p.employee_id === employeeId);
+      return dbPref?.first_position ?? null;
+    },
+    [earlyLatePrefs, preferences]
+  );
+
   const filteredMainMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return mainMembers;
-    return mainMembers.filter(
-      (m) =>
-        m.employee.username.toLowerCase().includes(q) ||
-        (m.employee.display_name ?? "").toLowerCase().includes(q) ||
-        (m.station ?? "").toLowerCase().includes(q)
-    );
-  }, [mainMembers, searchQuery]);
+    const filtered = mainMembers.filter((m) => {
+      if (q) {
+        const matchesSearch =
+          m.employee.username.toLowerCase().includes(q) ||
+          (m.employee.display_name ?? "").toLowerCase().includes(q) ||
+          (m.station ?? "").toLowerCase().includes(q) ||
+          (m.new_station ?? "").toLowerCase().includes(q);
+        if (!matchesSearch) return false;
+      }
+
+      if (slotFilter !== "all") {
+        const preview = previewPlan?.assignments.find((a) => a.shiftMemberId === m.id);
+        const existing = assignmentByMember.get(m.id);
+        const pos1 =
+          preview?.firstPosition ??
+          (existing?.first ? slotById.get(existing.first.slot_id)?.position : null) ??
+          null;
+        const pos2 =
+          preview?.secondPosition ??
+          (existing?.second ? slotById.get(existing.second.slot_id)?.position : null) ??
+          null;
+
+        if (slotFilter === "unassigned") {
+          if (pos1 !== null) return false;
+        } else if (slotFilter === "prefs_mismatch") {
+          const wanted = getEffectivePref(m.employee_id);
+          if (wanted === null || pos1 === null || doesPreferenceMatch(wanted, pos1)) return false;
+        } else if (slotFilter === "pref:early") {
+          if (getEffectivePref(m.employee_id) !== "early") return false;
+        } else if (slotFilter === "pref:late") {
+          if (getEffectivePref(m.employee_id) !== "late") return false;
+        } else if (slotFilter.startsWith("pref:")) {
+          const targetPrefPos = Number(slotFilter.slice(5));
+          if (getEffectivePref(m.employee_id) !== targetPrefPos) return false;
+        } else if (slotFilter.startsWith("b1:")) {
+          const targetPos = Number(slotFilter.slice(3));
+          if (pos1 !== targetPos) return false;
+        } else if (slotFilter.startsWith("b2:")) {
+          const targetPos = Number(slotFilter.slice(3));
+          if (pos2 !== targetPos) return false;
+        }
+      }
+
+      return true;
+    });
+
+    if (sortBy === "default") return filtered;
+
+    const compareStation = (aVal: string | null | undefined, bVal: string | null | undefined, desc = false) => {
+      const a = (aVal ?? "").trim();
+      const b = (bVal ?? "").trim();
+      if (!a && !b) return 0;
+      if (!a) return 1;
+      if (!b) return -1;
+      const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+      return desc ? -cmp : cmp;
+    };
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === "station_asc") return compareStation(a.station, b.station);
+      if (sortBy === "station_desc") return compareStation(a.station, b.station, true);
+      if (sortBy === "new_station_asc") return compareStation(a.new_station, b.new_station);
+      if (sortBy === "username_asc") return a.employee.username.localeCompare(b.employee.username);
+      return 0;
+    });
+  }, [mainMembers, searchQuery, slotFilter, sortBy, previewPlan, assignmentByMember, slotById, getEffectivePref]);
+
+  const preferenceSummary = useMemo(() => {
+    const byPos = new Map<SlotPosition, { total: number; mismatched: number }>();
+    for (const pos of POSITIONS) byPos.set(pos, { total: 0, mismatched: 0 });
+    const earlyStat = { total: 0, mismatched: 0 };
+    const lateStat = { total: 0, mismatched: 0 };
+
+    let totalRequested = 0;
+    let totalMismatched = 0;
+
+    for (const m of mainMembers) {
+      const wanted = getEffectivePref(m.employee_id);
+      if (!wanted) continue;
+      totalRequested += 1;
+      const preview = previewPlan?.assignments.find((a) => a.shiftMemberId === m.id);
+      const existing = assignmentByMember.get(m.id);
+      const pos1 =
+        preview?.firstPosition ??
+        (existing?.first ? slotById.get(existing.first.slot_id)?.position : null) ??
+        null;
+      const isMismatch = pos1 !== null && !doesPreferenceMatch(wanted, pos1);
+      if (isMismatch) totalMismatched += 1;
+
+      if (wanted === "early") {
+        earlyStat.total += 1;
+        if (isMismatch) earlyStat.mismatched += 1;
+      } else if (wanted === "late") {
+        lateStat.total += 1;
+        if (isMismatch) lateStat.mismatched += 1;
+      } else {
+        const entry = byPos.get(wanted)!;
+        entry.total += 1;
+        if (isMismatch) entry.mismatched += 1;
+      }
+    }
+
+    return { totalRequested, totalMismatched, byPos, earlyStat, lateStat };
+  }, [mainMembers, getEffectivePref, previewPlan, assignmentByMember, slotById]);
+
+  const stationDiffPreview = useMemo(() => {
+    if (!stationPasteText.trim()) return null;
+    const parsed = parseGoogleSheetStations(stationPasteText);
+    const currentMap = new Map<string, string | null>();
+    for (const m of members) {
+      currentMap.set(m.employee.username.toUpperCase(), m.new_station ?? m.station ?? null);
+    }
+    const diff = computeStationDiff(parsed.rows, currentMap);
+    return { parsed, diff };
+  }, [stationPasteText, members]);
+
+  async function handleApplyStationPaste() {
+    if (!shift || !stationDiffPreview) return;
+    const toUpdate = stationDiffPreview.diff
+      .filter((d) => d.kind === "moved" || d.kind === "initial")
+      .map((d) => ({ username: d.username, new_station: d.newStation }));
+    if (toUpdate.length === 0) return;
+
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("batch_update_new_stations", {
+        p_shift_id: shift.id,
+        p_chamber_id: selectedChamberId,
+        p_items: toUpdate,
+        p_request_id: makeRequestId("planner_station_paste"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { updated: number };
+      setStatusBanner(`Updated ${res.updated} new station record(s).`);
+      setStationPasteText("");
+      setShowStationModal(false);
+      await loadPlannerData(shiftDate, selectedChamberId);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   function buildEngineInputs(): AllocationMemberInput[] {
     const prefMap = new Map<string, PreferenceRow>();
@@ -589,14 +769,88 @@ export function BreakPlannerClient({
     }
   }
 
-  async function handleSwapSelected() {
-    if (selectedSwapIds.length < 2) return;
+  const mutualSwapPairs = useMemo(() => {
+    const mismatched = mainMembers
+      .map((m) => {
+        const asgn = assignmentByMember.get(m.id);
+        const pos = asgn?.first ? slotById.get(asgn.first.slot_id)?.position ?? null : null;
+        const pref = getEffectivePref(m.employee_id);
+        if (!pos || !pref || doesPreferenceMatch(pref, pos)) return null;
+        return { member: m, pos, pref };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const usedIds = new Set<string>();
+    const pairs: {
+      a: { member: ShiftMemberWithEmployee; pos: SlotPosition; pref: QuickPrefValue };
+      b: { member: ShiftMemberWithEmployee; pos: SlotPosition; pref: QuickPrefValue };
+    }[] = [];
+
+    for (let i = 0; i < mismatched.length; i++) {
+      const a = mismatched[i];
+      if (usedIds.has(a.member.id)) continue;
+      for (let j = i + 1; j < mismatched.length; j++) {
+        const b = mismatched[j];
+        if (usedIds.has(b.member.id)) continue;
+        if (doesPreferenceMatch(a.pref, b.pos) && doesPreferenceMatch(b.pref, a.pos)) {
+          usedIds.add(a.member.id);
+          usedIds.add(b.member.id);
+          pairs.push({ a, b });
+          break;
+        }
+      }
+    }
+
+    return pairs;
+  }, [mainMembers, assignmentByMember, slotById, getEffectivePref]);
+
+  const swapSuggestions = useMemo(() => {
+    if (selectedSwapIds.length !== 1) return null;
+    const selectedMember = mainMembers.find((m) => m.id === selectedSwapIds[0]);
+    if (!selectedMember) return null;
+
+    const myAssign = assignmentByMember.get(selectedMember.id);
+    const myPos = myAssign?.first ? slotById.get(myAssign.first.slot_id)?.position ?? null : null;
+    if (!myPos) {
+      return { selectedMember, myPos: null as SlotPosition | null, myPref: null as QuickPrefValue, candidates: [] };
+    }
+
+    const myPref = getEffectivePref(selectedMember.employee_id);
+
+    const candidates = mainMembers
+      .filter((m) => m.id !== selectedMember.id)
+      .map((m) => {
+        const asgn = assignmentByMember.get(m.id);
+        const pos = asgn?.first ? slotById.get(asgn.first.slot_id)?.position ?? null : null;
+        const pref = getEffectivePref(m.employee_id);
+        if (!pos || pos === myPos) return null;
+
+        const inMyWanted = myPref !== null && doesPreferenceMatch(myPref, pos);
+        const wantsMine = pref !== null && doesPreferenceMatch(pref, myPos);
+        const isMutual = inMyWanted && wantsMine;
+        const score = isMutual ? 3 : inMyWanted ? 2 : wantsMine ? 1 : 0;
+
+        return { member: m, pos, pref, isMutual, inMyWanted, wantsMine, score };
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null)
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.pos !== b.pos) return a.pos - b.pos;
+        return a.member.employee.username.localeCompare(b.member.employee.username);
+      });
+
+    return { selectedMember, myPos, myPref, candidates };
+  }, [selectedSwapIds, mainMembers, assignmentByMember, slotById, getEffectivePref]);
+
+  async function handleSwapSelected(overrideIds?: string[]) {
+    const idsToSwap = overrideIds ?? selectedSwapIds;
+    if (idsToSwap.length < 2) return;
     setErrorBanner(null);
     setStatusBanner(null);
     setSaving(true);
 
     try {
-      const selected = selectedSwapIds
+      const selected = idsToSwap
         .map((id) => members.find((m) => m.id === id))
         .filter((m): m is ShiftMemberWithEmployee => Boolean(m));
 
@@ -684,6 +938,65 @@ export function BreakPlannerClient({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleQuickPreference(employeeId: string, val: QuickPrefValue) {
+    setErrorBanner(null);
+
+    if (val === "early" || val === "late") {
+      setEarlyLatePrefs((prev) => {
+        const next = { ...prev, [employeeId]: val };
+        try {
+          window.localStorage.setItem(earlyLateStorageKey, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+      const existingDb = preferences.find((p) => p.employee_id === employeeId);
+      if (existingDb?.first_position) {
+        await supabase.rpc("upsert_preference", {
+          p_employee_id: employeeId,
+          p_first_position: null,
+          p_second_position: null,
+        });
+      }
+      return;
+    }
+
+    setEarlyLatePrefs((prev) => {
+      if (!(employeeId in prev)) return prev;
+      const next = { ...prev };
+      delete next[employeeId];
+      try {
+        window.localStorage.setItem(earlyLateStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+
+    const { error: rpcError } = await supabase.rpc("upsert_preference", {
+      p_employee_id: employeeId,
+      p_first_position: val,
+      p_second_position: val,
+    });
+    if (rpcError) {
+      setErrorBanner(rpcError.message);
+      return;
+    }
+    setPreferences((prev) => {
+      const idx = prev.findIndex((p) => p.employee_id === employeeId);
+      if (idx === -1) {
+        return [
+          ...prev,
+          { id: `temp-${employeeId}`, employee_id: employeeId, first_position: val, second_position: val },
+        ];
+      }
+      const next = [...prev];
+      next[idx] = { ...next[idx], first_position: val, second_position: val };
+      return next;
+    });
   }
 
   async function handleSavePreference(e: React.FormEvent) {
@@ -848,7 +1161,7 @@ export function BreakPlannerClient({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="print:hidden flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Break Planner</h1>
           <p className="text-sm text-slate-600">
@@ -961,7 +1274,7 @@ export function BreakPlannerClient({
       )}
 
       {/* Slot Balance Strip */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="print:hidden grid gap-4 lg:grid-cols-2">
         {([
           { label: "1st Break Half", breakNo: 1 as const, stats: displayFirstBalance, labels: firstLabels },
           { label: "2nd Break Half", breakNo: 2 as const, stats: displaySecondBalance, labels: secondLabels },
@@ -976,16 +1289,48 @@ export function BreakPlannerClient({
               </span>
             </div>
             <div className="grid grid-cols-5 gap-2">
-              {POSITIONS.map((pos, idx) => {
+              {([
+            { key: "early" as const, label: "Early", stat: preferenceSummary.earlyStat },
+            { key: "late" as const, label: "Late", stat: preferenceSummary.lateStat },
+          ]).map(({ key, label, stat }) => {
+            if (stat.total === 0) return null;
+            const filterKey = `pref:${key}`;
+            const active = slotFilter === filterKey;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSlotFilter((prev) => (prev === filterKey ? "all" : filterKey))}
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                  active
+                    ? "border-slate-900 bg-slate-900 text-white"
+                    : stat.mismatched > 0
+                    ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                    : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                }`}
+              >
+                <span>{label}:</span>
+                <span>{stat.total}</span>
+                {stat.mismatched > 0 && (
+                  <span className="text-[10px] opacity-85">({stat.mismatched} swap?)</span>
+                )}
+              </button>
+            );
+          })}
+          {POSITIONS.map((pos, idx) => {
                 const slot = slotByKey.get(`${half.breakNo}:${pos}`);
                 const count = half.stats.counts[pos];
                 const bad = half.stats.outOfBalancePositions.includes(pos);
                 const isEditing = editingSlotId === slot?.id;
+                const filterKey = `b${half.breakNo}:${pos}`;
+                const isFiltered = slotFilter === filterKey;
                 return (
                   <div
                     key={pos}
-                    className={`rounded-lg border p-2 text-center ${
-                      bad
+                    className={`rounded-lg border p-2 text-center transition ${
+                      isFiltered
+                        ? "border-slate-900 bg-slate-900/5 ring-2 ring-slate-900"
+                        : bad
                         ? "border-red-300 bg-red-50 text-red-900"
                         : "border-slate-200 bg-slate-50 text-slate-900"
                     }`}
@@ -1021,7 +1366,14 @@ export function BreakPlannerClient({
                         {half.labels[idx]}
                       </button>
                     )}
-                    <div className="mt-1 text-xl font-bold">{count}</div>
+                    <button
+                      type="button"
+                      onClick={() => setSlotFilter((prev) => (prev === filterKey ? "all" : filterKey))}
+                      title={isFiltered ? "Click to show all slots" : `Filter table to ${half.labels[idx]}`}
+                      className="mt-1 w-full rounded py-0.5 text-xl font-bold hover:bg-black/5"
+                    >
+                      {count}
+                    </button>
                   </div>
                 );
               })}
@@ -1029,6 +1381,64 @@ export function BreakPlannerClient({
           </div>
         ))}
       </div>
+
+      {/* Compact 1-Line Preferences & Mutual Swaps Bar */}
+      {(preferenceSummary.totalRequested > 0 || mutualSwapPairs.length > 0) && (
+        <div className="print:hidden flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-sm text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {preferenceSummary.totalRequested > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSwapsModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                <span>Preferences: {preferenceSummary.totalRequested} asked</span>
+                {preferenceSummary.totalMismatched > 0 && (
+                  <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                    {preferenceSummary.totalMismatched} mismatched
+                  </span>
+                )}
+              </button>
+            )}
+
+            {mutualSwapPairs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSwapsModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400 bg-emerald-100 px-3 py-1 font-bold text-emerald-950 hover:bg-emerald-200"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                <span>Mutual swaps ready ({mutualSwapPairs.length})</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {preferenceSummary.totalMismatched > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSlotFilter((prev) => (prev === "prefs_mismatch" ? "all" : "prefs_mismatch"))
+                }
+                className={`rounded-full border px-2.5 py-1 font-semibold transition ${
+                  slotFilter === "prefs_mismatch"
+                    ? "border-amber-700 bg-amber-700 text-white"
+                    : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                }`}
+              >
+                {slotFilter === "prefs_mismatch" ? "Showing mismatched (Clear)" : "Filter mismatched"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSwapsModal(true)}
+              className="font-semibold text-slate-700 hover:text-slate-900 underline"
+            >
+              Open panel
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Conflicts / Manager prompts */}
       {previewPlan && previewPlan.conflicts.length > 0 && (
@@ -1057,6 +1467,53 @@ export function BreakPlannerClient({
                 placeholder="Find by station or username…"
                 className="min-h-[42px] w-64 rounded-lg border border-slate-300 bg-slate-50 px-3 text-sm focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
+
+              <select
+                aria-label="Filter by break slot"
+                value={slotFilter}
+                onChange={(e) => setSlotFilter(e.target.value)}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
+              >
+                <option value="all">Slot: All</option>
+                <option value="unassigned">Slot: Unassigned</option>
+                {preferenceSummary.totalMismatched > 0 && (
+                  <option value="prefs_mismatch">
+                    Prefs: Mismatched ({preferenceSummary.totalMismatched})
+                  </option>
+                )}
+                {POSITIONS.map((p, i) => (
+                  <option key={`b1-${p}`} value={`b1:${p}`}>
+                    1st Break: {firstLabels[i]}
+                  </option>
+                ))}
+                {POSITIONS.map((p, i) => (
+                  <option key={`b2-${p}`} value={`b2:${p}`}>
+                    2nd Break: {secondLabels[i]}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Sort break planner rows"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
+              >
+                <option value="default">Sort: Default</option>
+                <option value="station_asc">Sort: Station (A → Z)</option>
+                <option value="station_desc">Sort: Station (Z → A)</option>
+                <option value="new_station_asc">Sort: New Station (A → Z)</option>
+                <option value="username_asc">Sort: Username (A → Z)</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setShowStationModal(true)}
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>Update Stations</span>
+              </button>
 
               <label className="flex min-h-[42px] cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800">
                 <input
@@ -1112,7 +1569,7 @@ export function BreakPlannerClient({
               <button
                 type="button"
                 disabled={saving || selectedSwapIds.length < 2}
-                onClick={handleSwapSelected}
+                onClick={() => handleSwapSelected()}
                 className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-indigo-700 px-4 text-sm font-semibold text-white hover:bg-indigo-800 disabled:opacity-50"
               >
                 <ArrowLeftRight className="h-4 w-4" />
@@ -1121,9 +1578,118 @@ export function BreakPlannerClient({
             )}
           </div>
 
+          {/* Swap Suggestions when 1 person is checked */}
+          {swapSuggestions && (
+            <div className="no-print rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-indigo-950">
+                  Swap suggestions for{" "}
+                  <span className="font-mono">{swapSuggestions.selectedMember.employee.username}</span>
+                  {swapSuggestions.myPos ? (
+                    <>
+                      {" "}
+                      (on <span className="font-mono">{firstLabels[swapSuggestions.myPos - 1]}</span>
+                      {swapSuggestions.myPref === "early"
+                        ? " · wants Early"
+                        : swapSuggestions.myPref === "late"
+                        ? " · wants Late"
+                        : swapSuggestions.myPref
+                        ? ` · wants ${firstLabels[swapSuggestions.myPref - 1]}`
+                        : ""}
+                      )
+                    </>
+                  ) : (
+                    " (no break assigned yet)"
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSwapIds([])}
+                  className="text-xs font-semibold text-indigo-700 hover:underline"
+                >
+                  Clear selection
+                </button>
+              </div>
+
+              {!swapSuggestions.myPos ? (
+                <p className="text-xs text-indigo-900">
+                  Assign a 1st break to this person first before swapping.
+                </p>
+              ) : swapSuggestions.candidates.length === 0 ? (
+                <p className="text-xs text-indigo-900">
+                  No staff on other break slots available to swap with yet.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(showAllSwapCandidates
+                      ? swapSuggestions.candidates
+                      : swapSuggestions.candidates.slice(0, 5)
+                    ).map((c) => {
+                      const stationTag = c.member.new_station ?? c.member.station;
+                      const slotLabel = firstLabels[c.pos - 1];
+                      const prefLabel =
+                        c.pref === "early"
+                          ? "Early"
+                          : c.pref === "late"
+                          ? "Late"
+                          : c.pref
+                          ? firstLabels[c.pref - 1]
+                          : null;
+                      return (
+                        <button
+                          key={c.member.id}
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            handleSwapSelected([swapSuggestions.selectedMember.id, c.member.id])
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition disabled:opacity-50 ${
+                            c.isMutual
+                              ? "border-emerald-400 bg-emerald-100 font-bold text-emerald-950 hover:bg-emerald-200"
+                              : c.inMyWanted
+                              ? "border-amber-300 bg-amber-100 font-semibold text-amber-950 hover:bg-amber-200"
+                              : c.wantsMine
+                              ? "border-sky-300 bg-sky-100 font-semibold text-sky-950 hover:bg-sky-200"
+                              : "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                          }`}
+                        >
+                          <ArrowLeftRight className="h-3 w-3 shrink-0" />
+                          <span className="font-mono font-bold">{c.member.employee.username}</span>
+                          {stationTag && (
+                            <span className="font-mono text-[11px] opacity-80">({stationTag})</span>
+                          )}
+                          <span className="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px]">
+                            {slotLabel}
+                          </span>
+                          {c.isMutual ? (
+                            <span className="text-[10px] text-emerald-900">★ Mutual match</span>
+                          ) : prefLabel ? (
+                            <span className="text-[10px] opacity-80">wants {prefLabel}</span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    {swapSuggestions.candidates.length > 5 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllSwapCandidates((prev) => !prev)}
+                        className="rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+                      >
+                        {showAllSwapCandidates
+                          ? "Show fewer"
+                          : `+${swapSuggestions.candidates.length - 5} more`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 10PM Starters Picker (never auto-assigned) */}
           {tenPmMembers.length > 0 && (
-            <section className="rounded-xl border border-sky-200 bg-sky-50/70 p-4 space-y-3">
+            <section className="print:hidden rounded-xl border border-sky-200 bg-sky-50/70 p-4 space-y-3">
               <div className="flex items-center gap-2 text-sm font-bold text-sky-950">
                 <Clock className="h-4 w-4 text-sky-700" />
                 <span>10PM Starters — manager picks break (never auto-assigned)</span>
@@ -1162,14 +1728,37 @@ export function BreakPlannerClient({
           )}
 
           {/* Main Plan Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+          <section className="print:hidden rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                 <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
                   <tr>
                     <th className="no-print px-3 py-3 w-10">Swap</th>
                     <th className="px-4 py-3">Username</th>
-                    <th className="px-3 py-3">Station</th>
+                    <th className="px-3 py-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((prev) => (prev === "station_asc" ? "station_desc" : "station_asc"))
+                        }
+                        className="inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900"
+                      >
+                        <span>Station</span>
+                        <ArrowUpDown className="h-3 w-3" />
+                      </button>
+                    </th>
+                    <th className="px-3 py-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((prev) => (prev === "new_station_asc" ? "default" : "new_station_asc"))
+                        }
+                        className="inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900"
+                      >
+                        <span>New Station</span>
+                        <ArrowUpDown className="h-3 w-3" />
+                      </button>
+                    </th>
                     <th className="px-3 py-3">Shift</th>
                     <th className="px-4 py-3">1st Break (tap to assign)</th>
                     <th className="px-4 py-3">2nd Break</th>
@@ -1179,7 +1768,7 @@ export function BreakPlannerClient({
                 <tbody className="divide-y divide-slate-100">
                   {filteredMainMembers.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
+                      <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
                         {mainMembers.length === 0
                           ? "No main shift staff on this chamber yet. Add staff in Shift Setup first."
                           : "No staff match that station or username search."}
@@ -1237,6 +1826,9 @@ export function BreakPlannerClient({
                               className="w-20 min-h-[34px] rounded border border-slate-300 bg-white px-2 font-mono text-xs font-semibold uppercase"
                             />
                           </td>
+                          <td className="px-3 py-2.5 font-mono text-xs font-semibold text-sky-800">
+                            {m.new_station ?? "—"}
+                          </td>
                           <td className="px-3 py-2.5 uppercase text-xs font-semibold text-slate-600">
                             <div>{m.shift_type}</div>
                             {m.expected_end_at && (
@@ -1278,7 +1870,50 @@ export function BreakPlannerClient({
                               ))}
                             </select>
                           </td>
-                          <td className="px-4 py-2.5 text-xs text-slate-600">{reason}</td>
+                          <td className="px-4 py-2.5 text-xs text-slate-600">
+                            {(() => {
+                              const wanted = getEffectivePref(m.employee_id);
+                              const mismatch =
+                                wanted !== null && pos1 !== null && !doesPreferenceMatch(wanted, pos1);
+                              return (
+                                <div className="flex flex-col gap-1">
+                                  <select
+                                    aria-label={`Preferred break for ${m.employee.username}`}
+                                    value={wanted ?? ""}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      const nextVal: QuickPrefValue =
+                                        v === "early" || v === "late"
+                                          ? v
+                                          : v
+                                          ? (Number(v) as SlotPosition)
+                                          : null;
+                                      handleQuickPreference(m.employee_id, nextVal);
+                                    }}
+                                    className={`min-h-[30px] rounded border px-2 font-mono text-[11px] ${
+                                      mismatch
+                                        ? "border-amber-300 bg-amber-50 font-semibold text-amber-900"
+                                        : wanted !== null
+                                        ? "border-emerald-300 bg-emerald-50 font-semibold text-emerald-900"
+                                        : "border-slate-200 bg-white text-slate-600"
+                                    }`}
+                                  >
+                                    <option value="">No pref</option>
+                                    <option value="early">Wants Early ({firstLabels[0]}–{firstLabels[1]})</option>
+                                    <option value="late">Wants Late ({firstLabels[2]}–{firstLabels[4]})</option>
+                                    {POSITIONS.map((p, i) => (
+                                      <option key={p} value={p}>
+                                        Wants {firstLabels[i]}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {reason !== "—" && (
+                                    <span className="text-[11px] text-slate-500">{reason}</span>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </td>
                         </tr>
                       );
                     })
@@ -1598,6 +2233,270 @@ export function BreakPlannerClient({
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Compact Print-Only 5-Slot Break Plan (Username + New Station + Counts) */}
+      <section className="hidden print:block text-black space-y-3">
+        <div className="flex items-baseline justify-between border-b border-black pb-1">
+          <div className="text-sm font-bold">
+            {selectedChamber?.name ?? ""} Break Plan · DD {shiftDate}
+          </div>
+          <div className="text-[11px] font-semibold">
+            Main: {mainMembers.length} · 10PM: {tenPmMembers.length}
+          </div>
+        </div>
+
+        {([
+          { title: "1st Break", breakNo: 1 as const, labels: firstLabels },
+          { title: "2nd Break", breakNo: 2 as const, labels: secondLabels },
+        ]).map((half) => {
+          const slotGroups = POSITIONS.map((pos, idx) => {
+            const list = members
+              .filter((m) => {
+                const existing = assignmentByMember.get(m.id);
+                const asgn = half.breakNo === 1 ? existing?.first : existing?.second;
+                const assignedPos = asgn ? slotById.get(asgn.slot_id)?.position : null;
+                return assignedPos === pos;
+              })
+              .sort((a, b) =>
+                (a.new_station ?? a.station ?? "").localeCompare(
+                  b.new_station ?? b.station ?? "",
+                  undefined,
+                  { numeric: true, sensitivity: "base" }
+                )
+              );
+            return { pos, label: half.labels[idx], list };
+          });
+
+          const totalInHalf = slotGroups.reduce((acc, g) => acc + g.list.length, 0);
+          if (half.breakNo === 2 && totalInHalf === 0) return null;
+
+          return (
+            <div key={half.breakNo} className="space-y-1">
+              <div className="text-[11px] font-bold uppercase tracking-wide">
+                {half.title} ({totalInHalf})
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {slotGroups.map((group) => (
+                  <div
+                    key={group.pos}
+                    className="min-w-0 overflow-hidden border border-slate-400 rounded p-1 break-inside-avoid"
+                  >
+                    <div className="mb-1 flex items-center justify-between border-b border-slate-300 pb-0.5 text-[9.5px] font-bold">
+                      <span className="font-mono">{group.label}</span>
+                      <span>{group.list.length}</span>
+                    </div>
+                    {group.list.length === 0 ? (
+                      <div className="text-[8px] text-slate-400">—</div>
+                    ) : (
+                      <ul className="space-y-0.5">
+                        {group.list.map((m) => (
+                          <li
+                            key={m.id}
+                            className="flex min-w-0 items-center justify-between gap-1 border-b border-slate-100 pb-0.5 text-[8px] leading-tight"
+                          >
+                            <span className="min-w-0 truncate font-mono font-bold">
+                              {m.employee.username}
+                            </span>
+                            <span className="shrink-0 font-mono text-slate-700">
+                              {m.new_station ?? m.station ?? "—"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+
+        {(() => {
+          const unassigned = mainMembers.filter((m) => {
+            const existing = assignmentByMember.get(m.id);
+            return !existing?.first;
+          });
+          if (unassigned.length === 0) return null;
+          return (
+            <div className="border-t border-slate-300 pt-1 text-[9px]">
+              <strong>Unassigned ({unassigned.length}): </strong>
+              {unassigned
+                .map((m) => `${m.employee.username} (${m.new_station ?? m.station ?? "—"})`)
+                .join(", ")}
+            </div>
+          );
+        })()}
+      </section>
+
+      {showSwapsModal && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Preferences &amp; Mutual Swaps</h2>
+                <p className="text-xs text-slate-600">
+                  Review requested slots and apply mutual swaps without cluttering the main table.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSwapsModal(false)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
+              {/* Section 1: Mutual Swaps */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Mutual Swaps Ready ({mutualSwapPairs.length})
+                </h3>
+                {mutualSwapPairs.length === 0 ? (
+                  <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                    No mutual swap pairs found right now.
+                  </p>
+                ) : (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {mutualSwapPairs.map(({ a, b }) => (
+                      <div
+                        key={`${a.member.id}-${b.member.id}`}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50/70 px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <div>
+                            <strong className="font-mono">{a.member.employee.username}</strong>{" "}
+                            <span className="font-mono text-slate-600">({firstLabels[a.pos - 1]})</span>
+                            {" ↔ "}
+                            <strong className="font-mono">{b.member.employee.username}</strong>{" "}
+                            <span className="font-mono text-slate-600">({firstLabels[b.pos - 1]})</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleSwapSelected([a.member.id, b.member.id])}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                        >
+                          <ArrowLeftRight className="h-3 w-3" />
+                          <span>Swap</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Section 2: Preferences Breakdown */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Preferences Summary ({preferenceSummary.totalRequested} asked ·{" "}
+                  {preferenceSummary.totalMismatched} mismatched)
+                </h3>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {([
+                    { key: "early" as const, label: "Early", stat: preferenceSummary.earlyStat },
+                    { key: "late" as const, label: "Late", stat: preferenceSummary.lateStat },
+                  ]).map(({ key, label, stat }) => {
+                    if (stat.total === 0) return null;
+                    const filterKey = `pref:${key}`;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          setSlotFilter(filterKey);
+                          setShowSwapsModal(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 font-semibold text-slate-800 hover:bg-slate-100"
+                      >
+                        <span>{label}: {stat.total}</span>
+                        {stat.mismatched > 0 && (
+                          <span className="text-amber-700">({stat.mismatched} mismatched)</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {POSITIONS.map((pos, idx) => {
+                    const stat = preferenceSummary.byPos.get(pos);
+                    if (!stat || stat.total === 0) return null;
+                    const filterKey = `pref:${pos}`;
+                    return (
+                      <button
+                        key={pos}
+                        type="button"
+                        onClick={() => {
+                          setSlotFilter(filterKey);
+                          setShowSwapsModal(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 font-semibold text-slate-800 hover:bg-slate-100"
+                      >
+                        <span className="font-mono">{firstLabels[idx]}: {stat.total}</span>
+                        {stat.mismatched > 0 && (
+                          <span className="text-amber-700">({stat.mismatched} mismatched)</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showStationModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-slate-900">Update Stations (Paste)</h2>
+              <button
+                type="button"
+                onClick={() => setShowStationModal(false)}
+                className="text-sm font-semibold text-slate-500"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Paste 3 columns (<code>username</code>, optional <code>note</code>,{" "}
+              <code>station</code>) or 2 columns. Blank rows are skipped, and{" "}
+              <code>P</code> / <code>(Left)</code> differences are ignored when detecting moves.
+              Original <code>station</code> is kept; updates save to <code>new_station</code> on both
+              Break Planner and Live Board.
+            </p>
+            <textarea
+              rows={6}
+              value={stationPasteText}
+              onChange={(e) => setStationPasteText(e.target.value)}
+              placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)"}
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
+            />
+            {stationDiffPreview && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-700">
+                  Moved:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "moved").length} · Initial:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "initial").length} · Unchanged:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
+                  skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleApplyStationPaste}
+                    className="min-h-[42px] rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white"
+                  >
+                    Apply station updates
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

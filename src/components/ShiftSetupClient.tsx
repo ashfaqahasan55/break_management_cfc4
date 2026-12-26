@@ -822,7 +822,7 @@ export function ShiftSetupClient({
   return (
     <div className="space-y-6">
       {/* Header & controls */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="print:hidden flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold text-slate-900">Shift Setup</h1>
@@ -898,7 +898,7 @@ export function ShiftSetupClient({
       )}
 
       {/* Chamber selector + headcount cards (Main, Infill, Total kept separate) */}
-      <div className="grid gap-4 lg:grid-cols-12">
+      <div className="print:hidden grid gap-4 lg:grid-cols-12">
         <div className="no-print flex gap-2 lg:col-span-4">
           {initialChambers.map((chamber) => {
             const cTheme = getChamberTheme(chamber.name);
@@ -1269,7 +1269,7 @@ on conflict do nothing;`}
                 rows={5}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder={"KAURA20\t\tAZ02B04 (Left)\na.pillai5\t\tAZ02B05 (Left)\nTEST001, Alex Picker, 8pm"}
+                placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)\nTEST003, Alex Picker, 8pm"}
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 font-mono text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </div>
@@ -1409,7 +1409,7 @@ on conflict do nothing;`}
                 type="text"
                 value={manualStation}
                 onChange={(e) => setManualStation(e.target.value.toUpperCase())}
-                placeholder="AZ02B04 or CZ01B03"
+                placeholder="ST01 or ST02"
                 className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 font-mono text-sm uppercase focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </div>
@@ -1440,7 +1440,7 @@ on conflict do nothing;`}
       </section>
 
       {/* Roster table */}
-      <section className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+      <section className="print:hidden rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <h2 className="text-base font-bold text-slate-900">
             {selectedChamber?.name ?? ""} Roster ({filteredMembers.length})
@@ -1529,7 +1529,7 @@ on conflict do nothing;`}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") e.currentTarget.blur();
                           }}
-                          placeholder="e.g. AZ02B04"
+                          placeholder="e.g. ST01"
                           className="w-28 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-semibold uppercase"
                         />
                       </td>
@@ -1630,6 +1630,56 @@ on conflict do nothing;`}
               )}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      {/* Compact Print-Only Roster (Username, Name, Start Time + Counts) */}
+      <section className="hidden print:block text-black">
+        <div className="mb-2 flex items-baseline justify-between border-b border-black pb-1">
+          <div className="text-sm font-bold">
+            {selectedChamber?.name ?? ""} Roster · DD {shiftDate}
+          </div>
+          <div className="text-[11px] font-semibold">
+            Total: {members.length}
+            {" ("}
+            {Object.entries(headcount.byShiftType)
+              .filter(([, count]) => count > 0)
+              .map(([key, count]) => `${formatShiftTypeLabel(key, shift?.settings)}: ${count}`)
+              .join(" · ")}
+            {")"}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 items-start">
+          {[
+            members.slice(0, Math.ceil(members.length / 2)),
+            members.slice(Math.ceil(members.length / 2)),
+          ].map((halfMembers, colIdx) => (
+            <table key={colIdx} className="w-full table-fixed border-collapse text-[9.5px] leading-tight">
+              <thead>
+                <tr className="border-b border-slate-500 text-left font-bold uppercase">
+                  <th className="w-[34%] py-0.5 pr-1">Username</th>
+                  <th className="w-[48%] py-0.5 pr-1">Name</th>
+                  <th className="w-[18%] py-0.5 text-right">Start</th>
+                </tr>
+              </thead>
+              <tbody>
+                {halfMembers.map((member) => (
+                  <tr key={member.id} className="border-b border-slate-200">
+                    <td className="truncate py-0.5 pr-1 font-mono font-bold">
+                      {member.employee.username}
+                    </td>
+                    <td className="truncate py-0.5 pr-1">
+                      {member.employee.display_name ?? "—"}
+                    </td>
+                    <td className="py-0.5 text-right font-mono uppercase">
+                      {formatShiftTypeLabel(member.shift_type, shift?.settings)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ))}
         </div>
       </section>
 

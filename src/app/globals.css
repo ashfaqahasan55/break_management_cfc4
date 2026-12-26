@@ -7,22 +7,36 @@
 }
 
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 8mm;
+  }
+
   .no-print {
     display: none !important;
   }
 
+  html,
   body {
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
     background: white !important;
     color: black !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  body > div {
+    display: block !important;
+    min-height: 0 !important;
   }
 
   .print-container {
+    display: block !important;
+    width: 100% !important;
     padding: 0 !important;
     margin: 0 !important;
     max-width: none !important;
-  }
-
-  table {
-    font-size: 11px !important;
   }
 }

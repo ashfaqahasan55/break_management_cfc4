@@ -78,6 +78,7 @@ export interface ShiftMember {
   employee_id: string;
   chamber_id: string;
   station: string | null;
+  new_station?: string | null;
   shift_type: string;
   arrived_at: string | null;
   gone_at: string | null;

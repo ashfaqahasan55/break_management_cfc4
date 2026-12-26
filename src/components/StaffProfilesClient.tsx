@@ -1,7 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, Edit3, Plus, Search, Trash2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, ClipboardPaste, Edit3, Plus, Search, Trash2, X } from "lucide-react";
+import { parseRosterNamePaste, type ParsedRosterNameRow } from "@/lib/roster-name-parser";
 import { createClient } from "@/lib/supabase/client";
 import type { Chamber, Employee } from "@/lib/types";
 
@@ -20,6 +21,13 @@ export function StaffProfilesClient({
 
   const [editing, setEditing] = useState<Employee | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [showSync, setShowSync] = useState(false);
+  const [syncText, setSyncText] = useState("");
+  const [syncCreateNew, setSyncCreateNew] = useState(false);
+  const [syncChamberId, setSyncChamberId] = useState(initialChambers[0]?.id ?? "");
+  const [syncOverrides, setSyncOverrides] = useState<Record<number, string>>({});
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ emp: Employee; pastCount: number | null } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -75,6 +83,129 @@ export function StaffProfilesClient({
     setShowCreate(false);
     setEditing(null);
     setError(null);
+  }
+
+  function openSyncModal() {
+    setSyncText("");
+    setSyncCreateNew(false);
+    setSyncChamberId(initialChambers[0]?.id ?? "");
+    setSyncOverrides({});
+    setSyncError(null);
+    setShowSync(true);
+  }
+
+  const parsedSync = useMemo(() => {
+    if (!showSync || !syncText.trim()) return null;
+    const base = parseRosterNamePaste(syncText, employees);
+    const empByUsername = new Map(employees.map((e) => [e.username.toUpperCase(), e]));
+
+    const rows: ParsedRosterNameRow[] = base.rows.map((row) => {
+      const overrideUsername = syncOverrides[row.lineNumber];
+      if (row.status === "missing_barcode" && overrideUsername) {
+        const matched = empByUsername.get(overrideUsername.toUpperCase()) ?? null;
+        if (matched) {
+          const isSame = (matched.display_name ?? "").trim() === row.displayName;
+          return {
+            ...row,
+            username: matched.username,
+            existingEmployee: matched,
+            status: isSame ? "unchanged" : "ready_update",
+            reason: undefined,
+          };
+        }
+      }
+      return row;
+    });
+
+    const counts = {
+      readyUpdate: rows.filter((r) => r.status === "ready_update").length,
+      unchanged: rows.filter((r) => r.status === "unchanged").length,
+      readyNew: rows.filter((r) => r.status === "ready_new").length,
+      missingBarcode: rows.filter((r) => r.status === "missing_barcode").length,
+      duplicateInPaste: rows.filter((r) => r.status === "duplicate_in_paste").length,
+      invalid: rows.filter((r) => r.status === "invalid").length,
+    };
+
+    return { rows, counts };
+  }, [showSync, syncText, employees, syncOverrides]);
+
+  const actionableSyncRows = useMemo(() => {
+    if (!parsedSync) return [];
+    return parsedSync.rows.filter(
+      (r) => r.status === "ready_update" || (syncCreateNew && r.status === "ready_new")
+    );
+  }, [parsedSync, syncCreateNew]);
+
+  async function handleApplySync() {
+    if (actionableSyncRows.length === 0) return;
+    setSyncError(null);
+    setNotice(null);
+
+    if (!navigator.onLine) {
+      setSyncError("You are offline. Cannot sync staff names right now.");
+      return;
+    }
+
+    setSyncing(true);
+    let updatedCount = 0;
+    let createdCount = 0;
+    const savedList: Employee[] = [];
+    const failures: string[] = [];
+
+    try {
+      const CHUNK_SIZE = 10;
+      for (let i = 0; i < actionableSyncRows.length; i += CHUNK_SIZE) {
+        const chunk = actionableSyncRows.slice(i, i + CHUNK_SIZE);
+        const results = await Promise.all(
+          chunk.map(async (row) => {
+            if (!row.username) return null;
+            const existing = row.existingEmployee;
+            const { data, error: rpcError } = await supabase.rpc("upsert_employee", {
+              p_username: row.username,
+              p_home_chamber_id: existing ? existing.home_chamber_id : syncChamberId,
+              p_display_name: row.displayName,
+              p_active: existing ? existing.active : true,
+              p_employee_id: existing ? existing.id : null,
+            });
+            if (rpcError) {
+              failures.push(`${row.username}: ${rpcError.message}`);
+              return null;
+            }
+            if (existing) updatedCount += 1;
+            else createdCount += 1;
+            return data as Employee;
+          })
+        );
+        for (const item of results) {
+          if (item) savedList.push(item);
+        }
+      }
+
+      if (savedList.length > 0) {
+        setEmployees((prev) => {
+          const byId = new Map(prev.map((p) => [p.id, p]));
+          for (const saved of savedList) {
+            byId.set(saved.id, saved);
+          }
+          return Array.from(byId.values()).sort((a, b) => a.username.localeCompare(b.username));
+        });
+      }
+
+      if (failures.length > 0) {
+        setSyncError(`Some rows failed (${failures.length}): ${failures.slice(0, 3).join("; ")}`);
+        return;
+      }
+
+      const parts: string[] = [];
+      if (updatedCount > 0) parts.push(`${updatedCount} updated`);
+      if (createdCount > 0) parts.push(`${createdCount} created`);
+      setNotice(`Synced ${savedList.length} staff name(s) (${parts.join(", ")}).`);
+      setShowSync(false);
+    } catch {
+      setSyncError("Failed to sync staff names. Check your connection and try again.");
+    } finally {
+      setSyncing(false);
+    }
   }
 
   async function handleSave(e: React.FormEvent) {
@@ -190,14 +321,24 @@ export function StaffProfilesClient({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openCreate}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Add staff member</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={openSyncModal}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <ClipboardPaste className="h-4 w-4" />
+            <span>Sync names from sheet</span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Add staff member</span>
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -418,6 +559,205 @@ export function StaffProfilesClient({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Sync Names from Google Sheet Modal */}
+      {showSync && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Sync names from Google Sheet</h2>
+                <p className="text-xs text-slate-600">
+                  Copy and paste the table (<span className="font-mono">Name | Barcode | Expected Start | Expected End</span>). Rows with <span className="font-mono">Roster Name</span> are flagged automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSync(false)}
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {syncError && (
+              <div
+                role="alert"
+                className="mb-3 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{syncError}</span>
+              </div>
+            )}
+
+            <textarea
+              rows={5}
+              value={syncText}
+              onChange={(e) => {
+                setSyncText(e.target.value);
+                setSyncOverrides({});
+              }}
+              placeholder={"Jane Picker\tTEST001\t6:00 pm\t6:00 am\nJohn Picker\tTEST002\t9:00 pm\t4:30 am\nAlex Picker\tRoster Name\t6:00 pm\t6:00 am"}
+              className="w-full rounded-lg border border-slate-300 p-3 font-mono text-xs focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+            />
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={syncCreateNew}
+                  onChange={(e) => setSyncCreateNew(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                <span>Also create profiles for new usernames</span>
+              </label>
+
+              {syncCreateNew && (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-slate-600">Default chamber:</span>
+                  <select
+                    value={syncChamberId}
+                    onChange={(e) => setSyncChamberId(e.target.value)}
+                    className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs focus:border-slate-900 focus:outline-none"
+                  >
+                    {initialChambers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {parsedSync && (
+              <>
+                <div className="mt-3 flex flex-wrap gap-2 text-xs font-semibold">
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">
+                    {parsedSync.counts.readyUpdate} to update
+                  </span>
+                  {syncCreateNew ? (
+                    <span className="rounded-full bg-blue-100 px-2.5 py-1 text-blue-800">
+                      {parsedSync.counts.readyNew} new to create
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">
+                      {parsedSync.counts.readyNew} new (skipped)
+                    </span>
+                  )}
+                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-600">
+                    {parsedSync.counts.unchanged} unchanged
+                  </span>
+                  {parsedSync.counts.missingBarcode > 0 && (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">
+                      {parsedSync.counts.missingBarcode} Roster Name / no barcode
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-lg border border-slate-200">
+                  <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-50 font-semibold uppercase text-slate-600">
+                      <tr>
+                        <th className="px-3 py-2">Name</th>
+                        <th className="px-3 py-2">Barcode / Username</th>
+                        <th className="px-3 py-2">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {parsedSync.rows.map((row) => (
+                        <tr key={row.lineNumber} className="hover:bg-slate-50">
+                          <td className="px-3 py-2 font-medium text-slate-900">{row.displayName || "—"}</td>
+                          <td className="px-3 py-2 font-mono text-slate-700">
+                            {row.username ? (
+                              row.username
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-amber-700">Roster Name</span>
+                                {row.suggestedMatches.map((match) => (
+                                  <button
+                                    key={match.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setSyncOverrides((prev) => ({
+                                        ...prev,
+                                        [row.lineNumber]: match.username,
+                                      }))
+                                    }
+                                    className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                                  >
+                                    Use {match.username}?
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2">
+                            {row.status === "ready_update" && (
+                              <span className="rounded bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-800">
+                                {row.existingEmployee?.display_name
+                                  ? `Update (was: ${row.existingEmployee.display_name})`
+                                  : "Add name"}
+                              </span>
+                            )}
+                            {row.status === "ready_new" && (
+                              <span
+                                className={`rounded px-2 py-0.5 font-semibold ${
+                                  syncCreateNew
+                                    ? "bg-blue-100 text-blue-800"
+                                    : "bg-slate-100 text-slate-600"
+                                }`}
+                              >
+                                {syncCreateNew ? "Create new" : "Not in directory"}
+                              </span>
+                            )}
+                            {row.status === "unchanged" && (
+                              <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-600">
+                                Up to date
+                              </span>
+                            )}
+                            {row.status === "missing_barcode" && (
+                              <span className="rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-800">
+                                Skipped (no barcode)
+                              </span>
+                            )}
+                            {(row.status === "duplicate_in_paste" || row.status === "invalid") && (
+                              <span className="rounded bg-red-100 px-2 py-0.5 font-semibold text-red-800">
+                                {row.reason ?? row.status}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSync(false)}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={syncing || actionableSyncRows.length === 0}
+                onClick={handleApplySync}
+                className="min-h-[42px] rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {syncing
+                  ? "Syncing…"
+                  : `Apply ${actionableSyncRows.length} update${actionableSyncRows.length === 1 ? "" : "s"}`}
+              </button>
+            </div>
           </div>
         </div>
       )}
