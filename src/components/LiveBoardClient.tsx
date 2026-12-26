@@ -79,6 +79,17 @@ function makeRequestId(prefix: string): string {
   return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
 }
 
+interface ChamberMoveRow {
+  id: string;
+  shift_member_id: string;
+  username: string;
+  display_name: string | null;
+  from_chamber_id: string | null;
+  to_chamber_id: string | null;
+  created_at: string;
+  undone: boolean;
+}
+
 const STATUS_BADGE: Record<LiveStatus, string> = {
   Expected: "bg-sky-100 text-sky-800",
   Late: "bg-red-100 text-red-800",
@@ -131,8 +142,48 @@ export function LiveBoardClient({
   const [showStationModal, setShowStationModal] = useState(false);
   const [stationPasteText, setStationPasteText] = useState("");
 
-  // Transfer modal
+  // Transfer modal & chamber moves log
   const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
+  const [chamberMoves, setChamberMoves] = useState<ChamberMoveRow[]>([]);
+  const [showMovesModal, setShowMovesModal] = useState(false);
+
+  // Undo stack for recent live actions + 5s floating toast countdown
+  const [undoStack, setUndoStack] = useState<{ label: string; undo: () => Promise<void> }[]>([]);
+  const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
+
+  function pushUndo(label: string, undo: () => Promise<void>) {
+    setUndoStack((prev) => [{ label, undo }, ...prev].slice(0, 20));
+    setUndoSecondsLeft(5);
+  }
+
+  useEffect(() => {
+    if (undoSecondsLeft <= 0) return;
+    const t = setTimeout(() => setUndoSecondsLeft((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [undoSecondsLeft]);
+
+  async function handleUndoLast() {
+    const top = undoStack[0];
+    if (!top) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — cannot undo right now.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await top.undo();
+      setUndoStack((prev) => prev.slice(1));
+      setUndoSecondsLeft(0);
+      setStatusBanner(`Undid: ${top.label}`);
+      await loadData();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to undo action.");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   // Live clock tick every 30s so Break due / Due back / Late update live
   useEffect(() => {
@@ -208,6 +259,69 @@ export function LiveBoardClient({
       } else {
         setAssignments([]);
         setOpenToiletIds(new Set());
+      }
+
+      // Load all chamber moves for tonight's shift across all chambers
+      const { data: allShiftMembers } = await supabase
+        .from("shift_members")
+        .select("id, employee:employees(username, display_name)")
+        .eq("shift_id", loadedShift.id);
+
+      const allIds = (allShiftMembers ?? []).map((m: { id: string }) => m.id);
+      if (allIds.length > 0) {
+        const empByMemberId = new Map<string, { username: string; display_name: string | null }>();
+        for (const m of allShiftMembers as unknown as {
+          id: string;
+          employee: { username: string; display_name: string | null } | null;
+        }[]) {
+          if (m.employee) empByMemberId.set(m.id, m.employee);
+        }
+
+        const { data: moveEvents } = await supabase
+          .from("events")
+          .select("id, shift_member_id, type, old, new, created_at")
+          .in("shift_member_id", allIds)
+          .in("type", ["chamber_transfer", "undo_chamber_transfer"])
+          .order("created_at", { ascending: false });
+
+        const undoneByMember = new Map<string, number>();
+        const parsedMoves: ChamberMoveRow[] = [];
+        for (const ev of (moveEvents ?? []) as {
+          id: string;
+          shift_member_id: string | null;
+          type: string;
+          old: { chamber_id?: string } | null;
+          new: { chamber_id?: string } | null;
+          created_at: string;
+        }[]) {
+          if (!ev.shift_member_id) continue;
+          if (ev.type === "undo_chamber_transfer") {
+            undoneByMember.set(
+              ev.shift_member_id,
+              (undoneByMember.get(ev.shift_member_id) ?? 0) + 1
+            );
+            continue;
+          }
+          const pendingUndos = undoneByMember.get(ev.shift_member_id) ?? 0;
+          const isUndone = pendingUndos > 0;
+          if (isUndone) {
+            undoneByMember.set(ev.shift_member_id, pendingUndos - 1);
+          }
+          const emp = empByMemberId.get(ev.shift_member_id);
+          parsedMoves.push({
+            id: ev.id,
+            shift_member_id: ev.shift_member_id,
+            username: emp?.username ?? "Unknown",
+            display_name: emp?.display_name ?? null,
+            from_chamber_id: ev.old?.chamber_id ?? null,
+            to_chamber_id: ev.new?.chamber_id ?? null,
+            created_at: ev.created_at,
+            undone: isUndone,
+          });
+        }
+        setChamberMoves(parsedMoves);
+      } else {
+        setChamberMoves([]);
       }
     } catch {
       setErrorBanner("Could not load live board. Check your connection.");
@@ -376,6 +490,46 @@ export function LiveBoardClient({
         setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
       } else {
         setStatusBanner(`${member.employee.username}: ${action.replace("_", " ")} saved.`);
+        if (action === "started" && breakNo) {
+          pushUndo(`${member.employee.username} Start B${breakNo}`, async () => {
+            await supabase
+              .from("assignments")
+              .update({ started_at: null })
+              .eq("shift_member_id", member.id)
+              .eq("break_no", breakNo);
+          });
+        } else if (action === "back" && breakNo) {
+          pushUndo(`${member.employee.username} Back B${breakNo}`, async () => {
+            await supabase
+              .from("assignments")
+              .update({ returned_at: null })
+              .eq("shift_member_id", member.id)
+              .eq("break_no", breakNo);
+          });
+        } else if (action === "gone_home") {
+          pushUndo(`${member.employee.username} Gone home`, async () => {
+            await supabase
+              .from("shift_members")
+              .update({ gone_at: null })
+              .eq("id", member.id);
+          });
+        } else if (action === "still_picking" || action === "still_out") {
+          const prevSnooze = member.snoozed_until ?? null;
+          pushUndo(`${member.employee.username} Snooze`, async () => {
+            await supabase
+              .from("shift_members")
+              .update({ snoozed_until: prevSnooze })
+              .eq("id", member.id);
+          });
+        } else if (action === "set_overtime") {
+          const prevEnd = member.expected_end_at ?? null;
+          pushUndo(`${member.employee.username} End time`, async () => {
+            await supabase
+              .from("shift_members")
+              .update({ expected_end_at: prevEnd })
+              .eq("id", member.id);
+          });
+        }
       }
       await loadData();
     } finally {
@@ -695,6 +849,20 @@ export function LiveBoardClient({
       }
       const res = data as { ok: number; conflicts: number };
       setStatusBanner(`Bulk ${action}: ${res.ok} updated (${res.conflicts} conflicts).`);
+      if (res.ok > 0) {
+        pushUndo(`Bulk ${action} (${items.length})`, async () => {
+          const field = action === "started" ? { started_at: null } : { returned_at: null };
+          await Promise.all(
+            items.map((it) =>
+              supabase
+                .from("assignments")
+                .update(field)
+                .eq("shift_member_id", it.shift_member_id)
+                .eq("break_no", it.break_no)
+            )
+          );
+        });
+      }
       setSelectedIds([]);
       await loadData();
     } finally {
@@ -717,7 +885,25 @@ export function LiveBoardClient({
       }
       const res = data as { status: string; message?: string };
       if (res.status === "moved") {
-        setStatusBanner(`Transferred ${member.employee.username} (receiving chamber alerted, break kept).`);
+        const targetName =
+          initialChambers.find((c) => c.id === targetChamberId)?.name ?? "other chamber";
+        setStatusBanner(
+          `Transferred ${member.employee.username} to ${targetName} (receiving chamber alerted, break kept).`
+        );
+        pushUndo(`Move ${member.employee.username} → ${targetName}`, async () => {
+          const { data: undoRes, error: undoErr } = await supabase.rpc(
+            "undo_last_member_action",
+            {
+              p_shift_member_id: member.id,
+              p_request_id: makeRequestId("undo_move"),
+            }
+          );
+          if (undoErr) throw new Error(undoErr.message);
+          const payload = undoRes as { status: string; message?: string };
+          if (payload.status !== "undone" && payload.status !== "idempotent_replay") {
+            throw new Error(payload.message ?? "Could not undo transfer.");
+          }
+        });
       } else {
         setErrorBanner(res.message ?? "Could not transfer.");
       }
@@ -870,6 +1056,14 @@ export function LiveBoardClient({
             }`}
           >
             Hourly Headcount
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowMovesModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <ArrowRightLeft className="h-3.5 w-3.5" />
+            <span>Moves ({chamberMoves.filter((m) => !m.undone).length})</span>
           </button>
         </div>
       </div>
@@ -1396,6 +1590,122 @@ export function LiveBoardClient({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Chamber Moves Tonight Modal */}
+      {showMovesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Chamber Moves Tonight ({chamberMoves.filter((m) => !m.undone).length})
+                </h2>
+                <p className="text-xs text-slate-600">
+                  All staff transfers across chambers for DD {shiftDate}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMovesModal(false)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            {(() => {
+              const activeMoves = chamberMoves.filter((m) => !m.undone);
+              const sentOut = activeMoves.filter((m) => m.from_chamber_id === selectedChamberId).length;
+              const receivedIn = activeMoves.filter((m) => m.to_chamber_id === selectedChamberId).length;
+              const chamberName = (id: string | null) =>
+                initialChambers.find((c) => c.id === id)?.name ?? "Unknown";
+
+              return (
+                <>
+                  <div className="mb-3 flex flex-wrap gap-2 text-xs font-semibold">
+                    <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-800">
+                      Total moves: {activeMoves.length}
+                    </span>
+                    <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-900">
+                      Sent from {chamberName(selectedChamberId)}: {sentOut}
+                    </span>
+                    <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-900">
+                      Moved into {chamberName(selectedChamberId)}: {receivedIn}
+                    </span>
+                  </div>
+
+                  <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">
+                    {chamberMoves.length === 0 ? (
+                      <div className="p-8 text-center text-sm text-slate-500">
+                        No chamber moves recorded for tonight yet.
+                      </div>
+                    ) : (
+                      <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                        <thead className="sticky top-0 bg-slate-50 font-semibold uppercase text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">Staff</th>
+                            <th className="px-3 py-2">From</th>
+                            <th className="px-3 py-2">To</th>
+                            <th className="px-3 py-2 text-right">Time</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {chamberMoves.map((mv) => (
+                            <tr key={mv.id} className={mv.undone ? "bg-slate-50 text-slate-400 line-through" : ""}>
+                              <td className="px-3 py-2">
+                                <span className="font-mono font-bold text-slate-900">
+                                  {mv.username}
+                                </span>
+                                {mv.display_name && (
+                                  <span className="ml-1.5 text-slate-600">{mv.display_name}</span>
+                                )}
+                                {mv.undone && (
+                                  <span className="ml-1.5 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 no-underline">
+                                    Undone
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 font-medium">{chamberName(mv.from_chamber_id)}</td>
+                              <td className="px-3 py-2 font-medium">{chamberName(mv.to_chamber_id)}</td>
+                              <td className="px-3 py-2 text-right font-mono">
+                                {formatLondonTime(mv.created_at)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* 5-second Floating Undo Toast */}
+      {undoSecondsLeft > 0 && undoStack.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span className="font-medium">{undoStack[0].label}</span>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleUndoLast}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Undo ({undoSecondsLeft}s)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoSecondsLeft(0)}
+            className="text-slate-400 hover:text-white"
+            aria-label="Dismiss undo"
+          >
+            ✕
+          </button>
         </div>
       )}
 

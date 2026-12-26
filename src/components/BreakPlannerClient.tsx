@@ -8,7 +8,9 @@ import {
   CheckCircle2,
   Clock,
   Printer,
+  QrCode,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -137,6 +139,38 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   const [stationPasteText, setStationPasteText] = useState("");
   const [showSwapsModal, setShowSwapsModal] = useState(false);
   const [showAllSwapCandidates, setShowAllSwapCandidates] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [undoToast, setUndoToast] = useState<{ label: string; undo: () => Promise<void> } | null>(null);
+  const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
+
+  function pushPlannerUndo(label: string, undo: () => Promise<void>) {
+    setUndoToast({ label, undo });
+    setUndoSecondsLeft(5);
+  }
+
+  useEffect(() => {
+    if (undoSecondsLeft <= 0) return;
+    const t = setTimeout(() => setUndoSecondsLeft((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [undoSecondsLeft]);
+
+  async function handlePlannerUndo() {
+    if (!undoToast) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      await undoToast.undo();
+      setStatusBanner(`Undid: ${undoToast.label}`);
+      setUndoToast(null);
+      setUndoSecondsLeft(0);
+      await loadPlannerData(shiftDate, selectedChamberId);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to undo.");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   // Rules form states
   const [prefEmpId, setPrefEmpId] = useState("");
@@ -734,6 +768,8 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   ) {
     const slot = slotByKey.get(`${breakNo}:${position}`);
     if (!slot) return;
+    const existingAssign = assignmentByMember.get(member.id);
+    const prevAsgn = breakNo === 1 ? existingAssign?.first : existingAssign?.second;
     setErrorBanner(null);
     setStatusBanner(null);
     setSaving(true);
@@ -762,6 +798,31 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
       } else {
         setStatusBanner(`Updated ${member.employee.username} break ${breakNo} to ${formatLondonTime(slot.starts_at)}.`);
+        pushPlannerUndo(
+          `${member.employee.username} B${breakNo} → ${formatLondonTime(slot.starts_at)}`,
+          async () => {
+            if (prevAsgn) {
+              const { error: undoErr } = await supabase.rpc("override_assignment", {
+                p_shift_member_id: member.id,
+                p_expected_version: member.version + 1,
+                p_break_no: breakNo,
+                p_slot_id: prevAsgn.slot_id,
+                p_minutes: prevAsgn.minutes,
+                p_source: "manual",
+                p_reason: "Undo break slot change",
+                p_request_id: makeRequestId("undo_override"),
+              });
+              if (undoErr) throw new Error(undoErr.message);
+            } else {
+              const { error: delErr } = await supabase
+                .from("assignments")
+                .delete()
+                .eq("shift_member_id", member.id)
+                .eq("break_no", breakNo);
+              if (delErr) throw new Error(delErr.message);
+            }
+          }
+        );
       }
       await loadPlannerData(shiftDate, selectedChamberId);
     } finally {
@@ -916,8 +977,47 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       if (res.status === "conflict") {
         setErrorBanner(res.message ?? "Conflict detected. Refreshing…");
       } else {
+        const undoLabel = `Swapped ${selected.map((s) => s.employee.username).join(" ↔ ")}`;
+        const reverseSwaps: {
+          shift_member_id: string;
+          expected_version: number;
+          break_no: number;
+          slot_id: string;
+          minutes: number;
+        }[] = [];
+        for (const targetMember of selected) {
+          const origAssign = assignmentByMember.get(targetMember.id);
+          if (origAssign?.first) {
+            reverseSwaps.push({
+              shift_member_id: targetMember.id,
+              expected_version: targetMember.version + 1,
+              break_no: 1,
+              slot_id: origAssign.first.slot_id,
+              minutes: origAssign.first.minutes,
+            });
+          }
+          if (origAssign?.second) {
+            reverseSwaps.push({
+              shift_member_id: targetMember.id,
+              expected_version: targetMember.version + 1,
+              break_no: 2,
+              slot_id: origAssign.second.slot_id,
+              minutes: origAssign.second.minutes,
+            });
+          }
+        }
         setStatusBanner(`Swapped breaks for ${selected.length} staff in one transaction.`);
         setSelectedSwapIds([]);
+        if (reverseSwaps.length >= 2) {
+          pushPlannerUndo(undoLabel, async () => {
+            const { error: undoErr } = await supabase.rpc("swap_assignments", {
+              p_swaps: reverseSwaps,
+              p_reason: `Undo: ${undoLabel}`,
+              p_request_id: makeRequestId("undo_swap"),
+            });
+            if (undoErr) throw new Error(undoErr.message);
+          });
+        }
       }
       await loadPlannerData(shiftDate, selectedChamberId);
     } finally {
@@ -1200,6 +1300,14 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowQrModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <QrCode className="h-3.5 w-3.5" />
+            <span>Staff QR</span>
           </button>
           <button
             type="button"
@@ -2454,6 +2562,78 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                   })}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5-second Floating Undo Toast */}
+      {undoSecondsLeft > 0 && undoToast && (
+        <div className="no-print fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
+          <span className="font-medium">{undoToast.label}</span>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handlePlannerUndo}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Undo ({undoSecondsLeft}s)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoSecondsLeft(0)}
+            className="text-slate-400 hover:text-white"
+            aria-label="Dismiss undo"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {showQrModal && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl text-center space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">Check My Break — Staff QR</h2>
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-900"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Staff scan this QR code and enter their username to see their latest break times.
+            </p>
+            <div className="flex justify-center">
+              <img
+                src={`https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(
+                  typeof window !== "undefined" ? `${window.location.origin}/my-break` : "/my-break"
+                )}`}
+                alt="QR code for Check My Break"
+                width={240}
+                height={240}
+                className="rounded-xl border border-slate-200 p-2"
+              />
+            </div>
+            <div className="rounded-lg bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-700 break-all">
+              {typeof window !== "undefined" ? `${window.location.origin}/my-break` : "/my-break"}
+            </div>
+            <div className="flex justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    navigator.clipboard?.writeText(`${window.location.origin}/my-break`);
+                    setStatusBanner("Copied /my-break link to clipboard.");
+                  }
+                }}
+                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Copy link
+              </button>
             </div>
           </div>
         </div>
