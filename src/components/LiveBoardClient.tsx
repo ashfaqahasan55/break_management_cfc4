@@ -1,0 +1,1314 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Barcode,
+  BellOff,
+  CheckCircle2,
+  ClipboardPaste,
+  Clock,
+  LogOut,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Volume2,
+  VolumeX,
+  XCircle,
+} from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import { formatLondonTime, getShiftStartDate } from "@/lib/london-time";
+import { getChamberTheme } from "@/lib/chamber-theme";
+import { playScanTone } from "@/lib/sound";
+import {
+  ALL_LIVE_STATUSES,
+  computeLiveStatus,
+  tallyLiveStatuses,
+  type LiveAssignmentInput,
+  type LiveStatus,
+} from "@/lib/live-status";
+import {
+  computeStationDiff,
+  parseGoogleSheetStations,
+} from "@/lib/station-paste-parser";
+import type { Chamber, Employee, Shift, ShiftMember } from "@/lib/types";
+
+interface ExtendedShiftMember extends ShiftMember {
+  employee: Employee;
+  new_station?: string | null;
+  snoozed_until?: string | null;
+  expected_end_at?: string | null;
+  transfer_alert_at?: string | null;
+  transfer_from_chamber_id?: string | null;
+}
+
+interface LiveAssignmentRow {
+  id: string;
+  shift_member_id: string;
+  break_no: 1 | 2;
+  slot_id: string;
+  minutes: number;
+  started_at: string | null;
+  returned_at: string | null;
+}
+
+interface BreakSlotRow {
+  id: string;
+  break_no: 1 | 2;
+  position: number;
+  starts_at: string;
+}
+
+interface HourlyCountRow {
+  id: string;
+  shift_id: string;
+  chamber_id: string;
+  hour_at: string;
+  staff_group: "main" | "infill";
+  counts: { picking: number; on_break: number; toilet: number; total_present: number };
+  confirmed_counts: { picking: number; on_break: number; toilet: number; total_present: number } | null;
+  confirmed_at: string | null;
+}
+
+function makeRequestId(prefix: string): string {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) {
+    return `${prefix}:${crypto.randomUUID()}`;
+  }
+  return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const STATUS_BADGE: Record<LiveStatus, string> = {
+  Expected: "bg-sky-100 text-sky-800",
+  Late: "bg-red-100 text-red-800",
+  Picking: "bg-emerald-100 text-emerald-800",
+  "Break due": "bg-amber-100 text-amber-900",
+  "On break": "bg-indigo-100 text-indigo-800",
+  "Due back": "bg-rose-100 text-rose-900",
+  Toilet: "bg-cyan-100 text-cyan-800",
+  "Gone home": "bg-slate-200 text-slate-600",
+};
+
+export function LiveBoardClient({
+  initialChambers,
+  initialShiftDate,
+}: {
+  initialChambers: Chamber[];
+  initialShiftDate: string;
+}) {
+  const supabase = useMemo(() => createClient(), []);
+  const [shiftDate, setShiftDate] = useState(initialShiftDate);
+  const [selectedChamberId, setSelectedChamberId] = useState(initialChambers[0]?.id ?? "");
+  const [tab, setTab] = useState<"live" | "hourly">("live");
+
+  const [shift, setShift] = useState<Shift | null>(null);
+  const [members, setMembers] = useState<ExtendedShiftMember[]>([]);
+  const [assignments, setAssignments] = useState<LiveAssignmentRow[]>([]);
+  const [slots, setSlots] = useState<BreakSlotRow[]>([]);
+  const [openToiletIds, setOpenToiletIds] = useState<Set<string>>(new Set());
+  const [hourlyRows, setHourlyRows] = useState<HourlyCountRow[]>([]);
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const [statusFilter, setStatusFilter] = useState<LiveStatus | "all">("all");
+  const [groupFilter, setGroupFilter] = useState<"all" | "main" | "infill">("all");
+  const [slotFilter, setSlotFilter] = useState<string>("all");
+  const [search, setSearch] = useState("");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  // Break barcode scanner state
+  const scanInputRef = useRef<HTMLInputElement | null>(null);
+  const [scanValue, setScanValue] = useState("");
+  const [scanMode, setScanMode] = useState<"auto" | "out" | "back">("auto");
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  // Update Stations paste modal
+  const [showStationModal, setShowStationModal] = useState(false);
+  const [stationPasteText, setStationPasteText] = useState("");
+
+  // Transfer modal
+  const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
+
+  // Live clock tick every 30s so Break due / Due back / Late update live
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const loadData = useCallback(async () => {
+    if (!selectedChamberId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setErrorBanner(null);
+
+    try {
+      const { data: ensured, error: shiftErr } = await supabase.rpc("ensure_shift", {
+        p_shift_date: shiftDate,
+      });
+      if (shiftErr || !ensured) {
+        setErrorBanner(shiftErr?.message ?? "Could not load shift.");
+        return;
+      }
+      const loadedShift = ensured as Shift;
+      setShift(loadedShift);
+
+      const [
+        { data: memberRows, error: mErr },
+        { data: slotRows },
+        { data: hRows },
+      ] = await Promise.all([
+        supabase
+          .from("shift_members")
+          .select("*, employee:employees(*)")
+          .eq("shift_id", loadedShift.id)
+          .eq("chamber_id", selectedChamberId)
+          .order("created_at", { ascending: true }),
+        supabase
+          .from("break_slots")
+          .select("id, break_no, position, starts_at")
+          .eq("shift_id", loadedShift.id)
+          .eq("chamber_id", selectedChamberId),
+        supabase
+          .from("hourly_counts")
+          .select("*")
+          .eq("shift_id", loadedShift.id)
+          .eq("chamber_id", selectedChamberId)
+          .order("hour_at", { ascending: true }),
+      ]);
+
+      if (mErr) {
+        setErrorBanner(mErr.message);
+        return;
+      }
+
+      const loadedMembers = (memberRows ?? []) as ExtendedShiftMember[];
+      setMembers(loadedMembers);
+      setSlots((slotRows ?? []) as BreakSlotRow[]);
+      setHourlyRows((hRows ?? []) as HourlyCountRow[]);
+
+      if (loadedMembers.length > 0) {
+        const ids = loadedMembers.map((m) => m.id);
+        const [{ data: asgnRows }, { data: tvRows }] = await Promise.all([
+          supabase.from("assignments").select("*").in("shift_member_id", ids),
+          supabase
+            .from("toilet_visits")
+            .select("shift_member_id")
+            .is("back_at", null)
+            .in("shift_member_id", ids),
+        ]);
+        setAssignments((asgnRows ?? []) as LiveAssignmentRow[]);
+        setOpenToiletIds(new Set((tvRows ?? []).map((r: { shift_member_id: string }) => r.shift_member_id)));
+      } else {
+        setAssignments([]);
+        setOpenToiletIds(new Set());
+      }
+    } catch {
+      setErrorBanner("Could not load live board. Check your connection.");
+    } finally {
+      setLoading(false);
+    }
+  }, [supabase, shiftDate, selectedChamberId]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    if (!shift?.id) return;
+    const ch = supabase
+      .channel(`live-${shift.id}-${selectedChamberId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "shift_members" }, () => loadData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "assignments" }, () => loadData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "toilet_visits" }, () => loadData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "hourly_counts" }, () => loadData())
+      .subscribe();
+    return () => {
+      supabase.removeChannel(ch);
+    };
+  }, [supabase, shift?.id, selectedChamberId, loadData]);
+
+  const slotMap = useMemo(() => {
+    const map = new Map<string, BreakSlotRow>();
+    for (const s of slots) map.set(s.id, s);
+    return map;
+  }, [slots]);
+
+  const assignmentsByMember = useMemo(() => {
+    const map = new Map<string, LiveAssignmentInput[]>();
+    for (const a of assignments) {
+      const slot = slotMap.get(a.slot_id);
+      if (!slot) continue;
+      const list = map.get(a.shift_member_id) ?? [];
+      list.push({
+        id: a.id,
+        breakNo: a.break_no,
+        startsAt: slot.starts_at,
+        minutes: a.minutes,
+        startedAt: a.started_at,
+        returnedAt: a.returned_at,
+      });
+      map.set(a.shift_member_id, list);
+    }
+    return map;
+  }, [assignments, slotMap]);
+
+  const rows = useMemo(() => {
+    const lateGrace = Number(shift?.settings?.late_grace_minutes ?? 15);
+    return members.map((m) => {
+      const list = assignmentsByMember.get(m.id) ?? [];
+      const firstBreak = list.find((a) => a.breakNo === 1) ?? null;
+      const secondBreak = list.find((a) => a.breakNo === 2) ?? null;
+      const computed = computeLiveStatus({
+        deliveryDate: shiftDate,
+        nowMs,
+        lateGraceMinutes: lateGrace,
+        member: {
+          shiftType: m.shift_type,
+          arrivedAt: m.arrived_at,
+          goneAt: m.gone_at,
+          snoozedUntil: m.snoozed_until ?? null,
+          expectedEndAt: m.expected_end_at ?? null,
+          hasOpenToiletVisit: openToiletIds.has(m.id),
+          assignments: list,
+        },
+      });
+      const isInfill = m.shift_type.toLowerCase() === "infill";
+      return { member: m, isInfill, firstBreak, secondBreak, ...computed };
+    });
+  }, [members, assignmentsByMember, openToiletIds, shiftDate, nowMs, shift?.settings]);
+
+  const slotOptions = useMemo(() => {
+    const sorted = [...slots].sort((a, b) =>
+      a.break_no !== b.break_no ? a.break_no - b.break_no : a.position - b.position
+    );
+    return sorted.map((s) => ({
+      value: `${s.break_no}:${s.position}`,
+      label:
+        s.position === 0
+          ? s.break_no === 1
+            ? `Infill · ${formatLondonTime(s.starts_at)}`
+            : `Infill OT · ${formatLondonTime(s.starts_at)}`
+          : `B${s.break_no} · ${formatLondonTime(s.starts_at)}`,
+      breakNo: s.break_no,
+      startsAt: s.starts_at,
+    }));
+  }, [slots]);
+
+  const mainRows = useMemo(() => rows.filter((r) => !r.isInfill), [rows]);
+  const infillRows = useMemo(() => rows.filter((r) => r.isInfill), [rows]);
+  const allTally = useMemo(() => tallyLiveStatuses(rows.map((r) => r.status)), [rows]);
+  const transferAlerts = useMemo(() => rows.filter((r) => r.member.transfer_alert_at), [rows]);
+  const pastEndAlerts = useMemo(
+    () => rows.filter((r) => !r.member.gone_at && (r.pastEndTime || r.infillPastEnd)),
+    [rows]
+  );
+
+  const filteredRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (statusFilter !== "all" && r.status !== statusFilter) return false;
+      if (groupFilter === "main" && r.isInfill) return false;
+      if (groupFilter === "infill" && !r.isInfill) return false;
+      if (slotFilter !== "all") {
+        const target = slotOptions.find((o) => o.value === slotFilter);
+        if (target) {
+          const matchesB1 = target.breakNo === 1 && r.firstBreak?.startsAt === target.startsAt;
+          const matchesB2 = target.breakNo === 2 && r.secondBreak?.startsAt === target.startsAt;
+          if (!matchesB1 && !matchesB2) return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        r.member.employee.username.toLowerCase().includes(q) ||
+        (r.member.station ?? "").toLowerCase().includes(q) ||
+        (r.member.new_station ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [rows, statusFilter, groupFilter, slotFilter, slotOptions, search]);
+
+  const stationDiffPreview = useMemo(() => {
+    if (!stationPasteText.trim()) return null;
+    const parsed = parseGoogleSheetStations(stationPasteText);
+    const currentMap = new Map<string, string | null>();
+    for (const m of members) {
+      currentMap.set(m.employee.username.toUpperCase(), m.new_station ?? m.station ?? null);
+    }
+    const diff = computeStationDiff(parsed.rows, currentMap);
+    return { parsed, diff };
+  }, [stationPasteText, members]);
+
+  async function runAction(
+    member: ExtendedShiftMember,
+    action: string,
+    breakNo?: 1 | 2,
+    newEndAt?: string | null
+  ) {
+    setErrorBanner(null);
+    setStatusBanner(null);
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — action NOT saved.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("live_action", {
+        p_shift_member_id: member.id,
+        p_expected_version: member.version,
+        p_action: action,
+        p_break_no: breakNo ?? null,
+        p_snooze_minutes: Number(shift?.settings?.snooze_minutes ?? 15),
+        p_new_end_at: newEndAt ?? null,
+        p_request_id: makeRequestId(action),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { status: string; message?: string };
+      if (res.status === "conflict") {
+        setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
+      } else {
+        setStatusBanner(`${member.employee.username}: ${action.replace("_", " ")} saved.`);
+      }
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleBreakScan(rawInput?: string) {
+    const raw = (rawInput ?? scanInputRef.current?.value ?? scanValue).trim().toUpperCase();
+    setScanValue("");
+    if (!raw) return;
+
+    setErrorBanner(null);
+    setStatusBanner(null);
+
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — break scan NOT saved.");
+      playScanTone("invalid", soundEnabled);
+      requestAnimationFrame(() => scanInputRef.current?.focus());
+      return;
+    }
+
+    const row = rows.find((r) => r.member.employee.username.toUpperCase() === raw);
+    if (!row) {
+      setErrorBanner(`${raw} is not on this chamber's shift.`);
+      playScanTone("unknown", soundEnabled);
+      requestAnimationFrame(() => scanInputRef.current?.focus());
+      return;
+    }
+
+    if (row.member.gone_at) {
+      setErrorBanner(`${raw} has already gone home.`);
+      playScanTone("duplicate", soundEnabled);
+      requestAnimationFrame(() => scanInputRef.current?.focus());
+      return;
+    }
+
+    const outBreak =
+      row.firstBreak && row.firstBreak.startedAt && !row.firstBreak.returnedAt
+        ? row.firstBreak
+        : row.secondBreak && row.secondBreak.startedAt && !row.secondBreak.returnedAt
+        ? row.secondBreak
+        : null;
+
+    const nextUnstarted =
+      row.firstBreak && !row.firstBreak.startedAt
+        ? row.firstBreak
+        : row.secondBreak && !row.secondBreak.startedAt
+        ? row.secondBreak
+        : null;
+
+    if (scanMode === "back" || (scanMode === "auto" && outBreak)) {
+      if (!outBreak) {
+        setErrorBanner(`${raw} is not currently out on a break.`);
+        playScanTone("duplicate", soundEnabled);
+      } else {
+        await runAction(row.member, "back", outBreak.breakNo);
+        playScanTone("success", soundEnabled);
+        setStatusBanner(`${raw} returned from Break ${outBreak.breakNo}.`);
+      }
+    } else {
+      if (outBreak) {
+        setErrorBanner(`${raw} is already out on Break ${outBreak.breakNo}.`);
+        playScanTone("duplicate", soundEnabled);
+      } else if (!nextUnstarted) {
+        setErrorBanner(`${raw} has no remaining unstarted break assigned.`);
+        playScanTone("duplicate", soundEnabled);
+      } else {
+        // If manager locked the scanner to a specific slot (e.g. 21:00), block wrong-slot scans
+        if (slotFilter !== "all") {
+          const targetSlot = slotOptions.find((o) => o.value === slotFilter);
+          if (targetSlot) {
+            const bookedTime = formatLondonTime(nextUnstarted.startsAt);
+            const targetTime = formatLondonTime(targetSlot.startsAt);
+            if (
+              nextUnstarted.breakNo !== targetSlot.breakNo ||
+              nextUnstarted.startsAt !== targetSlot.startsAt
+            ) {
+              setErrorBanner(
+                `${raw} is booked for B${nextUnstarted.breakNo} · ${bookedTime}, NOT ${targetSlot.label}. Switch scanner to "Any slot" or override in Planner.`
+              );
+              playScanTone("duplicate", soundEnabled);
+              requestAnimationFrame(() => scanInputRef.current?.focus());
+              return;
+            }
+            await runAction(row.member, "started", nextUnstarted.breakNo);
+            playScanTone("success", soundEnabled);
+            setStatusBanner(`${raw} scanned OUT for ${targetSlot.label} (${targetTime}).`);
+            requestAnimationFrame(() => scanInputRef.current?.focus());
+            return;
+          }
+        }
+        await runAction(row.member, "started", nextUnstarted.breakNo);
+        playScanTone("success", soundEnabled);
+        setStatusBanner(
+          `${raw} scanned OUT for Break ${nextUnstarted.breakNo} (${formatLondonTime(nextUnstarted.startsAt)}).`
+        );
+      }
+    }
+
+    requestAnimationFrame(() => scanInputRef.current?.focus());
+  }
+
+  function renderBreakCell(b: LiveAssignmentInput | null) {
+    if (!b) return <span className="text-xs text-slate-400">—</span>;
+    const slotTime = formatLondonTime(b.startsAt);
+    if (b.returnedAt) {
+      return (
+        <div className="space-y-0.5">
+          <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+            Done · {slotTime}
+          </span>
+          <div className="font-mono text-[10px] text-slate-500">
+            {formatLondonTime(b.startedAt)} → {formatLondonTime(b.returnedAt)}
+          </div>
+        </div>
+      );
+    }
+    if (b.startedAt) {
+      return (
+        <div className="space-y-0.5">
+          <span className="inline-flex items-center rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+            Out · {slotTime}
+          </span>
+          <div className="font-mono text-[10px] text-indigo-700">
+            Out {formatLondonTime(b.startedAt)}
+          </div>
+        </div>
+      );
+    }
+    const isDue = nowMs >= new Date(b.startsAt).getTime();
+    return (
+      <span
+        className={`inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
+          isDue ? "bg-amber-100 text-amber-900" : "bg-slate-100 text-slate-700"
+        }`}
+      >
+        {isDue ? `Due · ${slotTime}` : slotTime}
+      </span>
+    );
+  }
+
+  async function handleGrantInfillOvertime(member: ExtendedShiftMember) {
+    setErrorBanner(null);
+    setStatusBanner(null);
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — overtime NOT saved.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("grant_infill_overtime", {
+        p_shift_member_id: member.id,
+        p_expected_version: member.version,
+        p_end_hhmm: "06:00",
+        p_ot_break_hhmm: "04:30",
+        p_ot_break_minutes: 20,
+        p_request_id: makeRequestId("infill_ot"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { status: string; message?: string };
+      if (res.status === "conflict") {
+        setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
+      } else {
+        setStatusBanner(
+          `${member.employee.username}: Overtime authorised until 06:00 (+20m break at 04:30).`
+        );
+      }
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function runBulkAction(action: "started" | "back") {
+    const items = selectedIds
+      .map((id) => rows.find((r) => r.member.id === id))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r && r.activeBreak))
+      .map((r) => ({
+        shift_member_id: r.member.id,
+        expected_version: r.member.version,
+        break_no: r.activeBreak!.breakNo,
+      }));
+
+    if (items.length === 0) {
+      setErrorBanner("Select staff who have an active break.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("bulk_live_action", {
+        p_items: items,
+        p_action: action,
+        p_request_id: makeRequestId(`bulk_${action}`),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { ok: number; conflicts: number };
+      setStatusBanner(`Bulk ${action}: ${res.ok} updated (${res.conflicts} conflicts).`);
+      setSelectedIds([]);
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleTransfer(member: ExtendedShiftMember, targetChamberId: string) {
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("move_chamber", {
+        p_shift_member_id: member.id,
+        p_expected_version: member.version,
+        p_target_chamber_id: targetChamberId,
+        p_request_id: makeRequestId("move_chamber"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { status: string; message?: string };
+      if (res.status === "moved") {
+        setStatusBanner(`Transferred ${member.employee.username} (receiving chamber alerted, break kept).`);
+      } else {
+        setErrorBanner(res.message ?? "Could not transfer.");
+      }
+      setTransferMember(null);
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleApplyStationPaste() {
+    if (!shift || !stationDiffPreview) return;
+    const toUpdate = stationDiffPreview.diff
+      .filter((d) => d.kind === "moved" || d.kind === "initial")
+      .map((d) => ({ username: d.username, new_station: d.newStation }));
+    if (toUpdate.length === 0) return;
+
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("batch_update_new_stations", {
+        p_shift_id: shift.id,
+        p_chamber_id: selectedChamberId,
+        p_items: toUpdate,
+        p_request_id: makeRequestId("station_paste"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { updated: number };
+      setStatusBanner(`Updated ${res.updated} station records.`);
+      setStationPasteText("");
+      setShowStationModal(false);
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSnapshotNow() {
+    if (!shift) return;
+    setSaving(true);
+    try {
+      const { error } = await supabase.rpc("snapshot_hourly_counts", {
+        p_shift_id: shift.id,
+      });
+      if (error) setErrorBanner(error.message);
+      else setStatusBanner("Hourly snapshot saved.");
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleConfirmHourly(row: HourlyCountRow) {
+    setSaving(true);
+    try {
+      const { error } = await supabase.rpc("confirm_hourly_count", {
+        p_hourly_count_id: row.id,
+        p_confirmed_counts: row.counts,
+      });
+      if (error) setErrorBanner(error.message);
+      else setStatusBanner("Hour confirmed.");
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const selectedChamber = initialChambers.find((c) => c.id === selectedChamberId) ?? null;
+  const chamberTheme = getChamberTheme(selectedChamber?.name);
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">Live Floor Status</h1>
+          <p className="text-sm text-slate-600">
+            <span className="font-mono font-semibold text-slate-900">DD {shiftDate}</span> (starts
+            18:00 on <span className="font-mono">{getShiftStartDate(shiftDate)}</span>) ·{" "}
+            <strong>{mainRows.length}</strong> main ·{" "}
+            <strong className="text-indigo-700">{infillRows.length}</strong> infill ·{" "}
+            <strong>{rows.length}</strong> total
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="date"
+            value={shiftDate}
+            onChange={(e) => setShiftDate(e.target.value)}
+            className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium"
+          />
+          <button
+            type="button"
+            onClick={() => setShowStationModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            <span>Update Stations</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadData}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Chamber switcher + tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex gap-2">
+          {initialChambers.map((c) => {
+            const cTheme = getChamberTheme(c.name);
+            const active = c.id === selectedChamberId;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setSelectedChamberId(c.id)}
+                className={`min-h-[42px] rounded-xl border px-5 text-sm font-bold transition ${
+                  active ? cTheme.activeButton : cTheme.inactiveButton
+                }`}
+              >
+                {c.name}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => setTab("live")}
+            className={`min-h-[40px] rounded-lg px-4 text-sm font-semibold ${
+              tab === "live" ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+            }`}
+          >
+            Live Board
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("hourly")}
+            className={`min-h-[40px] rounded-lg px-4 text-sm font-semibold ${
+              tab === "hourly" ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+            }`}
+          >
+            Hourly Headcount
+          </button>
+        </div>
+      </div>
+
+      {/* Incoming transfer alerts */}
+      {transferAlerts.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-amber-950">
+            <AlertTriangle className="h-4 w-4 text-amber-600" />
+            <span>Incoming chamber transfers ({transferAlerts.length})</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {transferAlerts.map((r) => (
+              <button
+                key={r.member.id}
+                type="button"
+                onClick={() => runAction(r.member, "clear_transfer_alert")}
+                className="inline-flex items-center gap-2 rounded-lg bg-white border border-amber-300 px-3 py-1.5 text-xs font-semibold text-amber-950"
+              >
+                <span className="font-mono font-bold">{r.member.employee.username}</span>
+                <span>Acknowledge</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Past finish time confirmation banner (22:00 / 23:00 / 02:00 / Infill 04:30) */}
+      {pastEndAlerts.length > 0 && (
+        <div className="rounded-xl border border-rose-300 bg-rose-50 p-3.5 space-y-2.5">
+          <div className="flex items-center gap-2 text-sm font-bold text-rose-950">
+            <Clock className="h-4 w-4 text-rose-600" />
+            <span>
+              Past finish time — confirm removal ({pastEndAlerts.length})
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {pastEndAlerts.map((r) => (
+              <div
+                key={r.member.id}
+                className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs"
+              >
+                <span className="font-mono font-bold text-slate-900">
+                  {r.member.employee.username}
+                </span>
+                <span className="font-mono text-rose-700 font-semibold">
+                  {r.member.expected_end_at
+                    ? `Ended ${formatLondonTime(r.member.expected_end_at)}`
+                    : "Ended 04:30"}
+                </span>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => runAction(r.member, "gone_home")}
+                  className="rounded-md bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700"
+                >
+                  Gone home
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => runAction(r.member, "set_overtime", undefined, null)}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Keep on shift
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {errorBanner && (
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900">
+          <XCircle className="h-4 w-4 shrink-0" />
+          <span>{errorBanner}</span>
+        </div>
+      )}
+      {statusBanner && (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{statusBanner}</span>
+        </div>
+      )}
+
+      {tab === "live" ? (
+        <>
+          {/* Active status counts (always sum to total) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+            {(["Picking", "Break due", "On break", "Due back", "Toilet", "Gone home"] as LiveStatus[]).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter((prev) => (prev === st ? "all" : st))}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  statusFilter === st
+                    ? "border-slate-900 ring-2 ring-slate-900/15 bg-white"
+                    : "border-slate-200 bg-white hover:bg-slate-50"
+                }`}
+              >
+                <div className="text-[11px] font-semibold text-slate-500">{st}</div>
+                <div className="mt-0.5 text-xl font-bold text-slate-900">{allTally[st]}</div>
+              </button>
+            ))}
+          </div>
+
+          {/* Break barcode scanner (scan OUT / BACK) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleBreakScan(scanInputRef.current?.value);
+            }}
+            className={`flex flex-wrap items-center gap-2 rounded-2xl border p-3.5 shadow-sm ${chamberTheme.accentPanel}`}
+          >
+            <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-600 pr-1">
+              <Barcode className="h-4 w-4 text-slate-800" />
+              <span>Break scan</span>
+            </div>
+            <div className="flex gap-1 rounded-lg bg-slate-100 p-1">
+              {(
+                [
+                  { id: "auto", label: "Auto" },
+                  { id: "out", label: "Scan Out" },
+                  { id: "back", label: "Scan Back" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setScanMode(m.id)}
+                  className={`min-h-[34px] rounded-md px-3 text-xs font-semibold transition ${
+                    scanMode === m.id
+                      ? "bg-slate-900 text-white shadow-xs"
+                      : "text-slate-700 hover:bg-white/60"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <select
+              aria-label="Filter and lock break scanner to a specific slot"
+              value={slotFilter}
+              onChange={(e) => setSlotFilter(e.target.value)}
+              className="min-h-[46px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-900"
+            >
+              <option value="all">Any slot</option>
+              {slotOptions.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <input
+              ref={scanInputRef}
+              type="text"
+              autoComplete="off"
+              disabled={saving}
+              value={scanValue}
+              onChange={(e) => setScanValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  handleBreakScan(e.currentTarget.value);
+                }
+              }}
+              placeholder="Scan badge or type username to start / end break…"
+              className={`flex-1 min-w-[220px] min-h-[46px] rounded-xl border-2 bg-white px-3.5 font-mono text-sm font-bold uppercase focus:outline-none focus:ring-4 ${chamberTheme.scannerBorder}`}
+            />
+            <button
+              type="submit"
+              disabled={saving}
+              className="min-h-[46px] rounded-xl bg-slate-900 px-5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              Scan
+            </button>
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((v) => !v)}
+              className="inline-flex min-h-[46px] items-center justify-center rounded-xl border border-slate-300 bg-white px-3 text-slate-700 hover:bg-slate-50"
+              aria-label={soundEnabled ? "Mute sound" : "Enable sound"}
+            >
+              {soundEnabled ? <Volume2 className="h-4 w-4 text-emerald-600" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
+            </button>
+          </form>
+
+          {/* Filters & bulk actions */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Find username or station…"
+                  className="min-h-[38px] rounded-lg border border-slate-300 pl-9 pr-3 text-sm"
+                />
+              </div>
+              <select
+                value={slotFilter}
+                onChange={(e) => setSlotFilter(e.target.value)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+              >
+                <option value="all">All break slots</option>
+                {slotOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={groupFilter}
+                onChange={(e) => setGroupFilter(e.target.value as "all" | "main" | "infill")}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+              >
+                <option value="all">All groups ({rows.length})</option>
+                <option value="main">Main only ({mainRows.length})</option>
+                <option value="infill">Infill only ({infillRows.length})</option>
+              </select>
+            </div>
+
+            {selectedIds.length > 0 && (
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => runBulkAction("started")}
+                  className="min-h-[38px] rounded-lg bg-indigo-700 px-3 text-xs font-semibold text-white"
+                >
+                  Bulk Started ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => runBulkAction("back")}
+                  className="min-h-[38px] rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white"
+                >
+                  Bulk Back ({selectedIds.length})
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Live table */}
+          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <tr>
+                    <th className="px-3 py-3 w-8" />
+                    <th className="px-3 py-3">Username</th>
+                    <th className="px-3 py-3">Station</th>
+                    <th className="px-3 py-3">New station</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3">1st Break</th>
+                    <th className="px-3 py-3">2nd Break</th>
+                    <th className="px-3 py-3 text-right">One-tap actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
+                        No staff match this filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRows.map((r) => (
+                      <tr key={r.member.id} className="hover:bg-slate-50">
+                        <td className="px-3 py-2.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(r.member.id)}
+                            onChange={(e) =>
+                              setSelectedIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, r.member.id]
+                                  : prev.filter((id) => id !== r.member.id)
+                              )
+                            }
+                          />
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-mono font-bold text-slate-900">
+                            {r.member.employee.username}
+                          </div>
+                          <div className="text-[11px] uppercase font-semibold text-slate-500">
+                            {r.member.shift_type}
+                            {r.infillPastEnd && (
+                              <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-amber-900">
+                                Past end — confirm
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-xs text-slate-700">
+                          {r.member.station ?? "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-xs font-semibold text-indigo-700">
+                          {r.member.new_station ?? "—"}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${STATUS_BADGE[r.status]}`}>
+                            {r.status}
+                          </span>
+                          {r.needsNewTime && (
+                            <div className="mt-0.5 text-[10px] font-bold text-red-700">
+                              Needs new time (40m+)
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5">{renderBreakCell(r.firstBreak)}</td>
+                        <td className="px-3 py-2.5">{renderBreakCell(r.secondBreak)}</td>
+                        <td className="px-3 py-2.5 text-right">
+                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                            {r.activeBreak && !r.activeBreak.startedAt && (
+                              <button
+                                type="button"
+                                onClick={() => runAction(r.member, "started", r.activeBreak!.breakNo)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-indigo-700 px-2.5 text-xs font-semibold text-white"
+                              >
+                                <Play className="h-3 w-3" /> Started
+                              </button>
+                            )}
+                            {r.activeBreak && r.activeBreak.startedAt && !r.activeBreak.returnedAt && (
+                              <button
+                                type="button"
+                                onClick={() => runAction(r.member, "back", r.activeBreak!.breakNo)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-emerald-700 px-2.5 text-xs font-semibold text-white"
+                              >
+                                <RotateCcw className="h-3 w-3" /> Back
+                              </button>
+                            )}
+                            {(r.status === "Break due" || r.status === "Due back") && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runAction(
+                                    r.member,
+                                    r.status === "Break due" ? "still_picking" : "still_out"
+                                  )
+                                }
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900"
+                              >
+                                <BellOff className="h-3 w-3" />{" "}
+                                {r.status === "Break due" ? "Still picking" : "Still out"}
+                              </button>
+                            )}
+                            {r.isInfill && !r.secondBreak && !r.member.gone_at && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleGrantInfillOvertime(r.member)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 text-xs font-semibold text-indigo-900 hover:bg-indigo-100"
+                              >
+                                <Clock className="h-3 w-3" /> OT 06:00 (+20m)
+                              </button>
+                            )}
+                            {!r.member.gone_at && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setTransferMember(r.member)}
+                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700"
+                                >
+                                  <ArrowRightLeft className="h-3 w-3" /> Move
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => runAction(r.member, "gone_home")}
+                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700"
+                                >
+                                  <LogOut className="h-3 w-3" /> Gone
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      ) : (
+        /* HOURLY HEADCOUNT TAB */
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Hourly Headcount Snapshots</h2>
+              <p className="text-xs text-slate-500">
+                Split into main and infill. No per-person toilet data is stored. Kept 3 months.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSnapshotNow}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              <span>Save snapshot now</span>
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+              <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <tr>
+                  <th className="px-4 py-3">Hour (London)</th>
+                  <th className="px-4 py-3">Group</th>
+                  <th className="px-4 py-3">Picking</th>
+                  <th className="px-4 py-3">On break</th>
+                  <th className="px-4 py-3">Toilet</th>
+                  <th className="px-4 py-3">Total present</th>
+                  <th className="px-4 py-3 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {hourlyRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-8 text-center text-sm text-slate-500">
+                      No hourly snapshots recorded yet. Click &ldquo;Save snapshot now&rdquo; or enable the
+                      hourly pg_cron job in Supabase.
+                    </td>
+                  </tr>
+                ) : (
+                  hourlyRows.map((hr) => (
+                    <tr key={hr.id}>
+                      <td className="px-4 py-2.5 font-mono font-semibold">
+                        {formatLondonTime(hr.hour_at)}
+                      </td>
+                      <td className="px-4 py-2.5 uppercase text-xs font-semibold">
+                        <span className={hr.staff_group === "infill" ? "text-indigo-700" : "text-slate-700"}>
+                          {hr.staff_group}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5">{hr.counts.picking}</td>
+                      <td className="px-4 py-2.5">{hr.counts.on_break}</td>
+                      <td className="px-4 py-2.5">{hr.counts.toilet}</td>
+                      <td className="px-4 py-2.5 font-bold">{hr.counts.total_present}</td>
+                      <td className="px-4 py-2.5 text-right">
+                        {hr.confirmed_at ? (
+                          <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                            Confirmed
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmHourly(hr)}
+                            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900"
+                          >
+                            Confirm
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Update Stations Paste Modal */}
+      {showStationModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-slate-900">Update Stations (Paste)</h2>
+              <button
+                type="button"
+                onClick={() => setShowStationModal(false)}
+                className="text-sm font-semibold text-slate-500"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Paste 3 columns (<code>username</code>, optional <code>note</code>,{" "}
+              <code>station</code>) or 2 columns. Blank rows are skipped, and{" "}
+              <code>P</code> / <code>(Left)</code> differences are ignored when detecting moves.
+              Original <code>station</code> is kept; updates save to <code>new_station</code>.
+            </p>
+            <textarea
+              rows={6}
+              value={stationPasteText}
+              onChange={(e) => setStationPasteText(e.target.value)}
+              placeholder={"KAURA20\t\tAZ02B04 (Left)\na.pillai5\t\tAZ02B05 (Left)"}
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
+            />
+            {stationDiffPreview && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-700">
+                  Moved:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "moved").length} · Initial:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "initial").length} · Unchanged:{" "}
+                  {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
+                  skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleApplyStationPaste}
+                    className="min-h-[42px] rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white"
+                  >
+                    Apply station updates
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Chamber Transfer Modal */}
+      {transferMember && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <h2 className="text-base font-bold text-slate-900">
+              Move chamber for <span className="font-mono">{transferMember.employee.username}</span>
+            </h2>
+            <p className="text-xs text-slate-600">
+              Keeps their break position. The receiving chamber will see a transfer alert.
+            </p>
+            <div className="flex flex-col gap-2">
+              {initialChambers
+                .filter((c) => c.id !== selectedChamberId)
+                .map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => handleTransfer(transferMember, c.id)}
+                    className="min-h-[44px] rounded-lg bg-slate-900 text-sm font-semibold text-white"
+                  >
+                    Transfer to {c.name}
+                  </button>
+                ))}
+              <button
+                type="button"
+                onClick={() => setTransferMember(null)}
+                className="min-h-[40px] rounded-lg border border-slate-300 text-sm font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
