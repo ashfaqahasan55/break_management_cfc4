@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertCircle, LogIn } from "lucide-react";
+import { AlertCircle, Loader2, LogIn } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 
 export function LoginForm({ isConfigured }: { isConfigured: boolean }) {
@@ -34,14 +34,13 @@ export function LoginForm({ isConfigured }: { isConfigured: boolean }) {
 
       if (authError) {
         setError(authError.message);
+        setSubmitting(false);
         return;
       }
 
-      router.push(nextPath.startsWith("/") ? nextPath : "/setup");
-      router.refresh();
+      router.replace(nextPath.startsWith("/") ? nextPath : "/setup");
     } catch {
       setError("Unable to reach authentication server. Check your connection.");
-    } finally {
       setSubmitting(false);
     }
   }
@@ -110,7 +109,7 @@ export function LoginForm({ isConfigured }: { isConfigured: boolean }) {
         disabled={submitting || !isConfigured}
         className="inline-flex w-full min-h-[48px] items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
       >
-        <LogIn className="h-4 w-4" />
+        {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
         <span>{submitting ? "Signing in…" : "Sign in"}</span>
       </button>
     </form>

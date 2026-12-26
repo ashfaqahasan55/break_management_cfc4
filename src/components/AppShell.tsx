@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { LogOut, ClipboardList, Users, Clock, CalendarClock, BarChart3, Settings, Droplets } from "lucide-react";
@@ -32,18 +33,28 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [pendingHref, setPendingHref] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPendingHref(null);
+  }, [pathname]);
 
   async function handleSignOut() {
     const supabase = createClient();
     await supabase.auth.signOut();
-    router.push("/login");
-    router.refresh();
+    router.replace("/login");
   }
 
   return (
     <div className="min-h-screen flex flex-col">
       <OfflineBanner />
       <header className="no-print sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+        {isPending && (
+          <div className="absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-slate-200">
+            <div className="h-full w-1/2 animate-pulse bg-slate-900" />
+          </div>
+        )}
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-sm font-bold text-white">
@@ -76,7 +87,8 @@ export function AppShell({
         >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const currentHref = pendingHref ?? pathname;
+            const isActive = currentHref === item.href || currentHref.startsWith(`${item.href}/`);
             if (item.stage) {
               return (
                 <span
@@ -96,6 +108,15 @@ export function AppShell({
               <Link
                 key={item.href}
                 href={item.href}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  if (pathname === item.href) return;
+                  e.preventDefault();
+                  setPendingHref(item.href);
+                  startTransition(() => {
+                    router.push(item.href);
+                  });
+                }}
                 className={`inline-flex shrink-0 min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
                   isActive
                     ? "bg-slate-900 text-white shadow-sm"
