@@ -769,8 +769,18 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     }
   }
 
+  const fixedRequirementEmpIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of requirements) {
+      if (r.expires_on && r.expires_on < shiftDate) continue;
+      set.add(r.employee_id);
+    }
+    return set;
+  }, [requirements, shiftDate]);
+
   const mutualSwapPairs = useMemo(() => {
     const mismatched = mainMembers
+      .filter((m) => !fixedRequirementEmpIds.has(m.employee_id))
       .map((m) => {
         const asgn = assignmentByMember.get(m.id);
         const pos = asgn?.first ? slotById.get(asgn.first.slot_id)?.position ?? null : null;
@@ -802,7 +812,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     }
 
     return pairs;
-  }, [mainMembers, assignmentByMember, slotById, getEffectivePref]);
+  }, [mainMembers, fixedRequirementEmpIds, assignmentByMember, slotById, getEffectivePref]);
 
   const swapSuggestions = useMemo(() => {
     if (selectedSwapIds.length !== 1) return null;
@@ -818,7 +828,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     const myPref = getEffectivePref(selectedMember.employee_id);
 
     const candidates = mainMembers
-      .filter((m) => m.id !== selectedMember.id)
+      .filter((m) => m.id !== selectedMember.id && !fixedRequirementEmpIds.has(m.employee_id))
       .map((m) => {
         const asgn = assignmentByMember.get(m.id);
         const pos = asgn?.first ? slotById.get(asgn.first.slot_id)?.position ?? null : null;
@@ -840,7 +850,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       });
 
     return { selectedMember, myPos, myPref, candidates };
-  }, [selectedSwapIds, mainMembers, assignmentByMember, slotById, getEffectivePref]);
+  }, [selectedSwapIds, mainMembers, fixedRequirementEmpIds, assignmentByMember, slotById, getEffectivePref]);
 
   async function handleSwapSelected(overrideIds?: string[]) {
     const idsToSwap = overrideIds ?? selectedSwapIds;
