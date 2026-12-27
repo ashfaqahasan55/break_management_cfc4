@@ -12,9 +12,20 @@ export interface ParsedStationRow {
   side: "left" | "right" | null;
 }
 
+export interface StationPasteMemberRef {
+  username: string;
+  displayName: string | null;
+}
+
+export interface StationPasteOptions {
+  members?: StationPasteMemberRef[];
+  decoratedByBase?: Map<string, string>;
+}
+
 export interface StationPasteResult {
   rows: ParsedStationRow[];
   skippedBlankStations: string[];
+  unmatchedNames: string[];
   invalidLines: { lineNumber: number; raw: string }[];
 }
 
@@ -70,17 +81,50 @@ export function parseStationCodeMeta(station: string): {
 }
 
 /**
- * Parses the 3-column Google Sheet station paste format (tab-separated):
- *   col 1: username (may be empty for unmanned stations -> skipped)
- *   col 2: note (usually empty)
- *   col 3: station code (e.g. "AZ02B04 (Left)", "AZ02B10P")
- * Also gracefully accepts 2-column (username + station) lines.
+ * Normalizes a person's display name for matching scraper output against Staff Profiles.
  */
-export function parseGoogleSheetStations(text: string): StationPasteResult {
+export function normalizePersonName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Looks like a station code (e.g. AZ02B04, CZ01B10P, ST01).
+ */
+function looksLikeStationCode(token: string): boolean {
+  const clean = token.trim().toUpperCase();
+  return /^(AZ|CZ|ST)\d{2}/i.test(clean);
+}
+
+/**
+ * Parses either:
+ * - Google Sheet 3-column format (`username | note | station`)
+ * - 2-column format (`username | station` or `Full Name | station` from dashboard scraper)
+ * - Swapped 2-column format (`station | Full Name` or `station | username`)
+ *
+ * When `options.members` is provided, Full Name rows resolve to the matching `username`.
+ * When `options.decoratedByBase` is provided, bare station codes (e.g. `CZ02B04`) restore
+ * their known `(Left)` / `P` suffix (e.g. `CZ02B04 (Left)`, `AZ02B10P`).
+ */
+export function parseGoogleSheetStations(
+  text: string,
+  options?: StationPasteOptions
+): StationPasteResult {
   const rows: ParsedStationRow[] = [];
   const skippedBlankStations: string[] = [];
+  const unmatchedNames: string[] = [];
   const invalidLines: { lineNumber: number; raw: string }[] = [];
 
+  const usernameByDisplayName = new Map<string, string>();
+  const knownUsernames = new Set<string>();
+  for (const m of options?.members ?? []) {
+    const u = normalizeUsername(m.username);
+    knownUsernames.add(u);
+    if (m.displayName) {
+      usernameByDisplayName.set(normalizePersonName(m.displayName), u);
+    }
+  }
+
+  const decoratedByBase = options?.decoratedByBase;
   const lines = text.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
@@ -92,7 +136,7 @@ export function parseGoogleSheetStations(text: string): StationPasteResult {
       ? rawLine.split("\t").map((c) => c.trim())
       : rawLine.split(",").map((c) => c.trim());
 
-    const rawUsername = cols[0] ?? "";
+    let rawIdentifier = cols[0] ?? "";
     let note: string | null = null;
     let rawStation = "";
 
@@ -100,30 +144,79 @@ export function parseGoogleSheetStations(text: string): StationPasteResult {
       note = cols[1] || null;
       rawStation = cols.slice(2).find((c) => c.length > 0) ?? "";
     } else if (cols.length === 2) {
-      rawStation = cols[1] ?? "";
+      // Auto-detect swapped `Station | Name` paste
+      if (looksLikeStationCode(cols[0]) && !looksLikeStationCode(cols[1])) {
+        rawStation = cols[0] ?? "";
+        rawIdentifier = cols[1] ?? "";
+      } else {
+        rawStation = cols[1] ?? "";
+      }
     } else {
       invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
       continue;
     }
 
-    // Empty username means unmanned station -> skip cleanly
-    if (!rawUsername) {
+    // Empty identifier means unmanned station -> skip cleanly
+    if (!rawIdentifier) {
       if (rawStation) skippedBlankStations.push(rawStation);
       continue;
     }
 
-    const username = normalizeUsername(rawUsername);
-    if (!isValidUsername(username) || !rawStation) {
+    // Skip obvious header rows
+    const idLower = rawIdentifier.toLowerCase();
+    if (
+      (idLower === "name" || idLower === "username" || idLower === "user" || idLower === "staff") &&
+      (rawStation.toLowerCase() === "station" ||
+        rawStation.toLowerCase() === "new station" ||
+        rawStation.toLowerCase() === "current station")
+    ) {
+      continue;
+    }
+
+    if (!rawStation) {
       invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
       continue;
     }
 
-    const { baseStation, chamberHint, aisle, isPlatform, side } = parseStationCodeMeta(rawStation);
+    let resolvedUsername: string | null = null;
+    const candidateUpper = normalizeUsername(rawIdentifier);
+    if (knownUsernames.has(candidateUpper)) {
+      resolvedUsername = candidateUpper;
+    } else if (options?.members) {
+      const byName = usernameByDisplayName.get(normalizePersonName(rawIdentifier));
+      if (byName) {
+        resolvedUsername = byName;
+      } else if (isValidUsername(candidateUpper)) {
+        // Still allow valid username format even if not in current members list
+        resolvedUsername = candidateUpper;
+      } else {
+        unmatchedNames.push(rawIdentifier.trim());
+        continue;
+      }
+    } else if (isValidUsername(candidateUpper)) {
+      resolvedUsername = candidateUpper;
+    } else {
+      invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
+      continue;
+    }
+
+    const baseMeta = parseStationCodeMeta(rawStation);
+    let finalStation = rawStation;
+
+    // If scraper stripped (Left) or P, restore known decoration (e.g. CZ02B04 -> CZ02B04 (Left))
+    if (!baseMeta.isPlatform && !baseMeta.side && decoratedByBase) {
+      const decorated = decoratedByBase.get(baseMeta.baseStation);
+      if (decorated) {
+        finalStation = decorated;
+      }
+    }
+
+    const { baseStation, chamberHint, aisle, isPlatform, side } = parseStationCodeMeta(finalStation);
     rows.push({
       lineNumber: i + 1,
-      username,
+      username: resolvedUsername,
       note,
-      station: rawStation,
+      station: finalStation,
       baseStation,
       chamberHint,
       aisle,
@@ -132,7 +225,7 @@ export function parseGoogleSheetStations(text: string): StationPasteResult {
     });
   }
 
-  return { rows, skippedBlankStations, invalidLines };
+  return { rows, skippedBlankStations, unmatchedNames, invalidLines };
 }
 
 /**
@@ -172,4 +265,54 @@ export function computeStationDiff(
   }
 
   return diff;
+}
+
+const STATION_DECORATION_STORAGE_KEY = "bp_station_decorations_v1";
+
+/**
+ * Builds a `baseStation -> decoratedStation` map (e.g. `CZ02B04 -> CZ02B04 (Left)`,
+ * `AZ02B10 -> AZ02B10P`) from current shift stations + persisted localStorage history.
+ */
+export function buildDecoratedStationMap(
+  stations: (string | null | undefined)[]
+): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(STATION_DECORATION_STORAGE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as Record<string, string>;
+        for (const [k, v] of Object.entries(saved)) {
+          map.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  let changed = false;
+  for (const st of stations) {
+    if (!st) continue;
+    const meta = parseStationCodeMeta(st);
+    if (meta.isPlatform || meta.side) {
+      if (map.get(meta.baseStation) !== st.trim()) {
+        map.set(meta.baseStation, st.trim());
+        changed = true;
+      }
+    }
+  }
+
+  if (changed && typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(
+        STATION_DECORATION_STORAGE_KEY,
+        JSON.stringify(Object.fromEntries(map.entries()))
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  return map;
 }

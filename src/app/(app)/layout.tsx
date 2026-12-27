@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getCachedUser } from "@/lib/supabase/server";
 import { getSupabaseEnv } from "@/lib/supabase/env";
 import { AppShell } from "@/components/AppShell";
 
@@ -13,12 +13,8 @@ export default async function AuthenticatedAppLayout({
     redirect("/login");
   }
 
-  const supabase = await createClient();
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
+  const [supabase, user] = await Promise.all([createClient(), getCachedUser()]);
 
-  const user = session?.user;
   if (!user) {
     redirect("/login");
   }

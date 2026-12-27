@@ -18,7 +18,11 @@ import {
   XCircle,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import { computeStationDiff, parseGoogleSheetStations } from "@/lib/station-paste-parser";
+import {
+  buildDecoratedStationMap,
+  computeStationDiff,
+  parseGoogleSheetStations,
+} from "@/lib/station-paste-parser";
 import {
   detectClockChangeNight,
   formatLondonTime,
@@ -145,7 +149,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
 
   function pushPlannerUndo(label: string, undo: () => Promise<void>) {
     setUndoToast({ label, undo });
-    setUndoSecondsLeft(5);
+    setUndoSecondsLeft(10);
   }
 
   useEffect(() => {
@@ -512,7 +516,16 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
 
   const stationDiffPreview = useMemo(() => {
     if (!stationPasteText.trim()) return null;
-    const parsed = parseGoogleSheetStations(stationPasteText);
+    const decoratedByBase = buildDecoratedStationMap(
+      members.flatMap((m) => [m.station, m.new_station])
+    );
+    const parsed = parseGoogleSheetStations(stationPasteText, {
+      members: members.map((m) => ({
+        username: m.employee.username,
+        displayName: m.employee.display_name,
+      })),
+      decoratedByBase,
+    });
     const currentMap = new Map<string, string | null>();
     for (const m of members) {
       currentMap.set(m.employee.username.toUpperCase(), m.new_station ?? m.station ?? null);
@@ -543,7 +556,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         return;
       }
       const res = data as { updated: number };
-      setStatusBanner(`Updated ${res.updated} new station record(s).`);
+      setStatusBanner(`Updated ${res.updated} current station record(s).`);
       setStationPasteText("");
       setShowStationModal(false);
       await loadPlannerData(shiftDate, selectedChamberId);
@@ -1620,7 +1633,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 <option value="default">Sort: Default</option>
                 <option value="station_asc">Sort: Station (A → Z)</option>
                 <option value="station_desc">Sort: Station (Z → A)</option>
-                <option value="new_station_asc">Sort: New Station (A → Z)</option>
+                <option value="new_station_asc">Sort: Current Station (A → Z)</option>
                 <option value="username_asc">Sort: Username (A → Z)</option>
               </select>
 
@@ -1873,7 +1886,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                         }
                         className="inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900"
                       >
-                        <span>New Station</span>
+                        <span>Current Station</span>
                         <ArrowUpDown className="h-3 w-3" />
                       </button>
                     </th>
@@ -2567,23 +2580,23 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         </div>
       )}
 
-      {/* 5-second Floating Undo Toast */}
+      {/* 10-second Floating Undo Toast */}
       {undoSecondsLeft > 0 && undoToast && (
-        <div className="no-print fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
-          <span className="font-medium">{undoToast.label}</span>
+        <div className="no-print fixed bottom-5 right-5 z-50 flex items-center gap-4 rounded-2xl border border-slate-700 bg-slate-900 px-5 py-3.5 text-sm text-white shadow-2xl">
+          <span className="font-semibold">{undoToast.label}</span>
           <button
             type="button"
             disabled={saving}
             onClick={handlePlannerUndo}
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
           >
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-4 w-4" />
             <span>Undo ({undoSecondsLeft}s)</span>
           </button>
           <button
             type="button"
             onClick={() => setUndoSecondsLeft(0)}
-            className="text-slate-400 hover:text-white"
+            className="rounded-lg p-1.5 text-base text-slate-400 hover:bg-slate-800 hover:text-white"
             aria-label="Dismiss undo"
           >
             ✕
@@ -2653,17 +2666,16 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              Paste 3 columns (<code>username</code>, optional <code>note</code>,{" "}
-              <code>station</code>) or 2 columns. Blank rows are skipped, and{" "}
-              <code>P</code> / <code>(Left)</code> differences are ignored when detecting moves.
-              Original <code>station</code> is kept; updates save to <code>new_station</code> on both
-              Break Planner and Live Board.
+              Paste <strong>Name + Station</strong> (from dashboard scraper) or{" "}
+              <strong>Username + Station</strong> (2 or 3 columns). Blank rows are skipped,{" "}
+              <code>P</code> / <code>(Left)</code> suffixes are restored automatically when known,
+              and updates save to <code>new_station</code> on both Break Planner and Live Board.
             </p>
             <textarea
               rows={6}
               value={stationPasteText}
               onChange={(e) => setStationPasteText(e.target.value)}
-              placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)"}
+              placeholder={"Jane Picker\tST01\nTEST002\t\tST02 (Left)"}
               className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
             />
             {stationDiffPreview && (
@@ -2675,6 +2687,12 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                   {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
                   skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
                 </div>
+                {stationDiffPreview.parsed.unmatchedNames.length > 0 && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
+                    <strong>Unmatched names ({stationDiffPreview.parsed.unmatchedNames.length}):</strong>{" "}
+                    {stationDiffPreview.parsed.unmatchedNames.join(", ")}
+                  </div>
+                )}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"

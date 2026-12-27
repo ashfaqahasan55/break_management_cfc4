@@ -11,6 +11,7 @@ import {
   Clock,
   LogOut,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -30,6 +31,7 @@ import {
   type LiveStatus,
 } from "@/lib/live-status";
 import {
+  buildDecoratedStationMap,
   computeStationDiff,
   parseGoogleSheetStations,
 } from "@/lib/station-paste-parser";
@@ -42,6 +44,7 @@ interface ExtendedShiftMember extends ShiftMember {
   expected_end_at?: string | null;
   transfer_alert_at?: string | null;
   transfer_from_chamber_id?: string | null;
+  moved_to_area?: string | null;
 }
 
 interface LiveAssignmentRow {
@@ -86,9 +89,13 @@ interface ChamberMoveRow {
   display_name: string | null;
   from_chamber_id: string | null;
   to_chamber_id: string | null;
+  from_area: string | null;
+  to_area: string | null;
   created_at: string;
   undone: boolean;
 }
+
+const EXTERNAL_AREAS = ["Inbound / Decant", "Bagging", "Despatch"];
 
 const STATUS_BADGE: Record<LiveStatus, string> = {
   Expected: "bg-sky-100 text-sky-800",
@@ -144,8 +151,17 @@ export function LiveBoardClient({
 
   // Transfer modal & chamber moves log
   const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
+  const [customOutArea, setCustomOutArea] = useState("");
   const [chamberMoves, setChamberMoves] = useState<ChamberMoveRow[]>([]);
   const [showMovesModal, setShowMovesModal] = useState(false);
+
+  // Add staff coming from another area (e.g. Inbound / Decant -> Pick)
+  const [showIncomingAreaModal, setShowIncomingAreaModal] = useState(false);
+  const [incomingUsername, setIncomingUsername] = useState("");
+  const [incomingFromArea, setIncomingFromArea] = useState("Inbound / Decant");
+  const [incomingCustomArea, setIncomingCustomArea] = useState("");
+  const [incomingStation, setIncomingStation] = useState("");
+  const [incomingShiftType, setIncomingShiftType] = useState("6pm");
 
   // Undo stack for recent live actions + 5s floating toast countdown
   const [undoStack, setUndoStack] = useState<{ label: string; undo: () => Promise<void> }[]>([]);
@@ -153,7 +169,7 @@ export function LiveBoardClient({
 
   function pushUndo(label: string, undo: () => Promise<void>) {
     setUndoStack((prev) => [{ label, undo }, ...prev].slice(0, 20));
-    setUndoSecondsLeft(5);
+    setUndoSecondsLeft(10);
   }
 
   useEffect(() => {
@@ -281,7 +297,14 @@ export function LiveBoardClient({
           .from("events")
           .select("id, shift_member_id, type, old, new, created_at")
           .in("shift_member_id", allIds)
-          .in("type", ["chamber_transfer", "undo_chamber_transfer"])
+          .in("type", [
+            "chamber_transfer",
+            "undo_chamber_transfer",
+            "area_transfer_out",
+            "undo_area_transfer_out",
+            "area_transfer_return",
+            "area_transfer_in",
+          ])
           .order("created_at", { ascending: false });
 
         const undoneByMember = new Map<string, number>();
@@ -290,12 +313,12 @@ export function LiveBoardClient({
           id: string;
           shift_member_id: string | null;
           type: string;
-          old: { chamber_id?: string } | null;
-          new: { chamber_id?: string } | null;
+          old: { chamber_id?: string; area?: string } | null;
+          new: { chamber_id?: string; area?: string } | null;
           created_at: string;
         }[]) {
           if (!ev.shift_member_id) continue;
-          if (ev.type === "undo_chamber_transfer") {
+          if (ev.type === "undo_chamber_transfer" || ev.type === "undo_area_transfer_out") {
             undoneByMember.set(
               ev.shift_member_id,
               (undoneByMember.get(ev.shift_member_id) ?? 0) + 1
@@ -315,6 +338,8 @@ export function LiveBoardClient({
             display_name: emp?.display_name ?? null,
             from_chamber_id: ev.old?.chamber_id ?? null,
             to_chamber_id: ev.new?.chamber_id ?? null,
+            from_area: ev.old?.area ?? null,
+            to_area: ev.new?.area ?? null,
             created_at: ev.created_at,
             undone: isUndone,
           });
@@ -386,7 +411,7 @@ export function LiveBoardClient({
         member: {
           shiftType: m.shift_type,
           arrivedAt: m.arrived_at,
-          goneAt: m.gone_at,
+          goneAt: m.gone_at ?? (m.moved_to_area ? m.created_at : null),
           snoozedUntil: m.snoozed_until ?? null,
           expectedEndAt: m.expected_end_at ?? null,
           hasOpenToiletVisit: openToiletIds.has(m.id),
@@ -449,7 +474,16 @@ export function LiveBoardClient({
 
   const stationDiffPreview = useMemo(() => {
     if (!stationPasteText.trim()) return null;
-    const parsed = parseGoogleSheetStations(stationPasteText);
+    const decoratedByBase = buildDecoratedStationMap(
+      members.flatMap((m) => [m.station, m.new_station])
+    );
+    const parsed = parseGoogleSheetStations(stationPasteText, {
+      members: members.map((m) => ({
+        username: m.employee.username,
+        displayName: m.employee.display_name,
+      })),
+      decoratedByBase,
+    });
     const currentMap = new Map<string, string | null>();
     for (const m of members) {
       currentMap.set(m.employee.username.toUpperCase(), m.new_station ?? m.station ?? null);
@@ -594,6 +628,13 @@ export function LiveBoardClient({
 
     if (row.member.gone_at) {
       setErrorBanner(`${raw} has already gone home.`);
+      playScanTone("duplicate", soundEnabled);
+      requestAnimationFrame(() => scanInputRef.current?.focus());
+      return;
+    }
+
+    if (row.member.moved_to_area) {
+      setErrorBanner(`${raw} is currently moved to ${row.member.moved_to_area}. Return them to Pick first.`);
       playScanTone("duplicate", soundEnabled);
       requestAnimationFrame(() => scanInputRef.current?.focus());
       return;
@@ -908,6 +949,119 @@ export function LiveBoardClient({
         setErrorBanner(res.message ?? "Could not transfer.");
       }
       setTransferMember(null);
+      setCustomOutArea("");
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleMoveToExternalArea(member: ExtendedShiftMember, areaName: string) {
+    const clean = areaName.trim();
+    if (!clean) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("move_to_external_area", {
+        p_shift_member_id: member.id,
+        p_expected_version: member.version,
+        p_area_name: clean,
+        p_request_id: makeRequestId("area_out"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { status: string; message?: string };
+      if (res.status === "moved") {
+        setStatusBanner(`Moved ${member.employee.username} to ${clean}.`);
+        pushUndo(`Move ${member.employee.username} → ${clean}`, async () => {
+          const { error: undoErr } = await supabase.rpc("undo_last_member_action", {
+            p_shift_member_id: member.id,
+            p_request_id: makeRequestId("undo_area_out"),
+          });
+          if (undoErr) throw new Error(undoErr.message);
+        });
+      } else {
+        setErrorBanner(res.message ?? "Could not move.");
+      }
+      setTransferMember(null);
+      setCustomOutArea("");
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleReturnFromExternalArea(member: ExtendedShiftMember) {
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("return_from_external_area", {
+        p_shift_member_id: member.id,
+        p_expected_version: member.version,
+        p_request_id: makeRequestId("area_return"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      const res = data as { status: string; message?: string; from_area?: string };
+      if (res.status === "returned") {
+        setStatusBanner(
+          `${member.employee.username} returned to Pick from ${res.from_area ?? "other area"}.`
+        );
+        pushUndo(`Return ${member.employee.username} to Pick`, async () => {
+          const { error: undoErr } = await supabase.rpc("undo_last_member_action", {
+            p_shift_member_id: member.id,
+            p_request_id: makeRequestId("undo_area_return"),
+          });
+          if (undoErr) throw new Error(undoErr.message);
+        });
+      } else {
+        setErrorBanner(res.message ?? "Could not return staff.");
+      }
+      await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleAddExternalArrival(e: React.FormEvent) {
+    e.preventDefault();
+    if (!shift) return;
+    const cleanUser = incomingUsername.trim().toUpperCase();
+    const fromArea =
+      incomingFromArea === "__custom__" ? incomingCustomArea.trim() : incomingFromArea;
+    if (!cleanUser || !fromArea) {
+      setErrorBanner("Username and source area are required.");
+      return;
+    }
+
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      const { error } = await supabase.rpc("add_external_area_arrival", {
+        p_shift_id: shift.id,
+        p_chamber_id: selectedChamberId,
+        p_username: cleanUser,
+        p_from_area: fromArea,
+        p_station: incomingStation.trim().toUpperCase() || null,
+        p_shift_type: incomingShiftType,
+        p_request_id: makeRequestId("area_in"),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      setStatusBanner(`Added ${cleanUser} (came from ${fromArea}).`);
+      setIncomingUsername("");
+      setIncomingCustomArea("");
+      setIncomingStation("");
+      setShowIncomingAreaModal(false);
       await loadData();
     } finally {
       setSaving(false);
@@ -1056,6 +1210,14 @@ export function LiveBoardClient({
             }`}
           >
             Hourly Headcount
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowIncomingAreaModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>From other area</span>
           </button>
           <button
             type="button"
@@ -1317,7 +1479,7 @@ export function LiveBoardClient({
                     <th className="px-3 py-3 w-8" />
                     <th className="px-3 py-3">Username</th>
                     <th className="px-3 py-3">Station</th>
-                    <th className="px-3 py-3">New station</th>
+                    <th className="px-3 py-3">Current station</th>
                     <th className="px-3 py-3">Status</th>
                     <th className="px-3 py-3">1st Break</th>
                     <th className="px-3 py-3">2nd Break</th>
@@ -1367,9 +1529,15 @@ export function LiveBoardClient({
                           {r.member.new_station ?? "—"}
                         </td>
                         <td className="px-3 py-2.5">
-                          <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${STATUS_BADGE[r.status]}`}>
-                            {r.status}
-                          </span>
+                          {r.member.moved_to_area ? (
+                            <span className="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+                              Moved: {r.member.moved_to_area}
+                            </span>
+                          ) : (
+                            <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${STATUS_BADGE[r.status]}`}>
+                              {r.status}
+                            </span>
+                          )}
                           {r.needsNewTime && (
                             <div className="mt-0.5 text-[10px] font-bold text-red-700">
                               Needs new time (40m+)
@@ -1423,7 +1591,16 @@ export function LiveBoardClient({
                                 <Clock className="h-3 w-3" /> OT 06:00 (+20m)
                               </button>
                             )}
-                            {!r.member.gone_at ? (
+                            {r.member.moved_to_area ? (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleReturnFromExternalArea(r.member)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" /> Return to Pick
+                              </button>
+                            ) : !r.member.gone_at ? (
                               <>
                                 <button
                                   type="button"
@@ -1556,16 +1733,16 @@ export function LiveBoardClient({
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              Paste 3 columns (<code>username</code>, optional <code>note</code>,{" "}
-              <code>station</code>) or 2 columns. Blank rows are skipped, and{" "}
-              <code>P</code> / <code>(Left)</code> differences are ignored when detecting moves.
-              Original <code>station</code> is kept; updates save to <code>new_station</code>.
+              Paste <strong>Name + Station</strong> (from dashboard scraper) or{" "}
+              <strong>Username + Station</strong> (2 or 3 columns). Blank rows are skipped,{" "}
+              <code>P</code> / <code>(Left)</code> suffixes are restored automatically when known,
+              and updates save to <code>new_station</code>.
             </p>
             <textarea
               rows={6}
               value={stationPasteText}
               onChange={(e) => setStationPasteText(e.target.value)}
-              placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)"}
+              placeholder={"Jane Picker\tST01\nTEST002\t\tST02 (Left)"}
               className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
             />
             {stationDiffPreview && (
@@ -1577,6 +1754,12 @@ export function LiveBoardClient({
                   {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
                   skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
                 </div>
+                {stationDiffPreview.parsed.unmatchedNames.length > 0 && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
+                    <strong>Unmatched names ({stationDiffPreview.parsed.unmatchedNames.length}):</strong>{" "}
+                    {stationDiffPreview.parsed.unmatchedNames.join(", ")}
+                  </div>
+                )}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
@@ -1617,10 +1800,18 @@ export function LiveBoardClient({
 
             {(() => {
               const activeMoves = chamberMoves.filter((m) => !m.undone);
-              const sentOut = activeMoves.filter((m) => m.from_chamber_id === selectedChamberId).length;
-              const receivedIn = activeMoves.filter((m) => m.to_chamber_id === selectedChamberId).length;
+              const sentOut = activeMoves.filter(
+                (m) => m.from_chamber_id === selectedChamberId
+              ).length;
+              const receivedIn = activeMoves.filter(
+                (m) => m.to_chamber_id === selectedChamberId
+              ).length;
               const chamberName = (id: string | null) =>
                 initialChambers.find((c) => c.id === id)?.name ?? "Unknown";
+              const formatFrom = (mv: ChamberMoveRow) =>
+                mv.from_area ?? chamberName(mv.from_chamber_id);
+              const formatTo = (mv: ChamberMoveRow) =>
+                mv.to_area ?? chamberName(mv.to_chamber_id);
 
               return (
                 <>
@@ -1667,8 +1858,8 @@ export function LiveBoardClient({
                                   </span>
                                 )}
                               </td>
-                              <td className="px-3 py-2 font-medium">{chamberName(mv.from_chamber_id)}</td>
-                              <td className="px-3 py-2 font-medium">{chamberName(mv.to_chamber_id)}</td>
+                              <td className="px-3 py-2 font-medium">{formatFrom(mv)}</td>
+                              <td className="px-3 py-2 font-medium">{formatTo(mv)}</td>
                               <td className="px-3 py-2 text-right font-mono">
                                 {formatLondonTime(mv.created_at)}
                               </td>
@@ -1685,23 +1876,23 @@ export function LiveBoardClient({
         </div>
       )}
 
-      {/* 5-second Floating Undo Toast */}
+      {/* 10-second Floating Undo Toast */}
       {undoSecondsLeft > 0 && undoStack.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white shadow-xl">
-          <span className="font-medium">{undoStack[0].label}</span>
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-4 rounded-2xl border border-slate-700 bg-slate-900 px-5 py-3.5 text-sm text-white shadow-2xl">
+          <span className="font-semibold">{undoStack[0].label}</span>
           <button
             type="button"
             disabled={saving}
             onClick={handleUndoLast}
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
           >
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-4 w-4" />
             <span>Undo ({undoSecondsLeft}s)</span>
           </button>
           <button
             type="button"
             onClick={() => setUndoSecondsLeft(0)}
-            className="text-slate-400 hover:text-white"
+            className="rounded-lg p-1.5 text-base text-slate-400 hover:bg-slate-800 hover:text-white"
             aria-label="Dismiss undo"
           >
             ✕
@@ -1709,38 +1900,195 @@ export function LiveBoardClient({
         </div>
       )}
 
-      {/* Chamber Transfer Modal */}
+      {/* Chamber / Area Transfer Modal */}
       {transferMember && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl space-y-4">
             <h2 className="text-base font-bold text-slate-900">
-              Move chamber for <span className="font-mono">{transferMember.employee.username}</span>
+              Move <span className="font-mono">{transferMember.employee.username}</span>
             </h2>
-            <p className="text-xs text-slate-600">
-              Keeps their break position. The receiving chamber will see a transfer alert.
-            </p>
-            <div className="flex flex-col gap-2">
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                To another Pick chamber (keeps break)
+              </div>
               {initialChambers
                 .filter((c) => c.id !== selectedChamberId)
                 .map((c) => (
                   <button
                     key={c.id}
                     type="button"
+                    disabled={saving}
                     onClick={() => handleTransfer(transferMember, c.id)}
-                    className="min-h-[44px] rounded-lg bg-slate-900 text-sm font-semibold text-white"
+                    className="w-full min-h-[42px] rounded-lg bg-slate-900 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
                   >
                     Transfer to {c.name}
                   </button>
                 ))}
+            </div>
+
+            <div className="space-y-2 border-t border-slate-200 pt-3">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                To another area (leaves Pick headcount)
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                {EXTERNAL_AREAS.map((area) => (
+                  <button
+                    key={area}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleMoveToExternalArea(transferMember, area)}
+                    className="min-h-[38px] rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    Move to {area}
+                  </button>
+                ))}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleMoveToExternalArea(transferMember, customOutArea);
+                }}
+                className="flex gap-1.5 pt-1"
+              >
+                <input
+                  type="text"
+                  value={customOutArea}
+                  onChange={(e) => setCustomOutArea(e.target.value)}
+                  placeholder="Other area (e.g. Marshalling)"
+                  className="flex-1 min-h-[36px] rounded-lg border border-slate-300 px-2.5 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={saving || !customOutArea.trim()}
+                  className="min-h-[36px] rounded-lg bg-amber-700 px-3 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  Move
+                </button>
+              </form>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setTransferMember(null);
+                setCustomOutArea("");
+              }}
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 text-sm font-semibold text-slate-700"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Add Staff Coming From Another Area Modal */}
+      {showIncomingAreaModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <form
+            onSubmit={handleAddExternalArrival}
+            className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl space-y-4"
+          >
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Add staff from another area
+              </h2>
+              <p className="text-xs text-slate-600">
+                Adds them to {initialChambers.find((c) => c.id === selectedChamberId)?.name ?? "Pick"} and logs the move.
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Username
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={incomingUsername}
+                  onChange={(e) => setIncomingUsername(e.target.value.toUpperCase())}
+                  placeholder="TEST001"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 font-mono text-sm uppercase"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Came from area
+                </label>
+                <select
+                  value={incomingFromArea}
+                  onChange={(e) => setIncomingFromArea(e.target.value)}
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                >
+                  {EXTERNAL_AREAS.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                  <option value="__custom__">Other area…</option>
+                </select>
+                {incomingFromArea === "__custom__" && (
+                  <input
+                    type="text"
+                    required
+                    value={incomingCustomArea}
+                    onChange={(e) => setIncomingCustomArea(e.target.value)}
+                    placeholder="Enter area name"
+                    className="mt-2 w-full min-h-[38px] rounded-lg border border-slate-300 px-3 text-sm"
+                  />
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    Station (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={incomingStation}
+                    onChange={(e) => setIncomingStation(e.target.value.toUpperCase())}
+                    placeholder="ST01"
+                    className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 font-mono text-xs uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    Shift type
+                  </label>
+                  <select
+                    value={incomingShiftType}
+                    onChange={(e) => setIncomingShiftType(e.target.value)}
+                    className="w-full min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold uppercase"
+                  >
+                    <option value="6pm">6pm</option>
+                    <option value="8pm">8pm</option>
+                    <option value="10pm">10pm</option>
+                    <option value="infill">Infill</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setTransferMember(null)}
-                className="min-h-[40px] rounded-lg border border-slate-300 text-sm font-semibold text-slate-700"
+                onClick={() => setShowIncomingAreaModal(false)}
+                className="min-h-[40px] rounded-lg border border-slate-300 px-4 text-xs font-semibold text-slate-700"
               >
                 Cancel
               </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="min-h-[40px] rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {saving ? "Adding…" : "Add to Pick"}
+              </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
     </div>

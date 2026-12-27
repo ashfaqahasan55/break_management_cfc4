@@ -76,4 +76,37 @@ describe("station-paste-parser (Google Sheet 3-column format)", () => {
     });
     expect(diff.find((d) => d.username === "B.NEPALI")?.kind).toBe("initial");
   });
+
+  it("matches Full Name from dashboard scraper and restores P / (Left) decorations", () => {
+    const paste = [
+      "Name\tStation",
+      "Amandeep Kaur\tCZ02B04",
+      "S. Kaur\tCZ02B10",
+      "Unknown Person\tCZ02B12",
+    ].join("\n");
+
+    const parsed = parseGoogleSheetStations(paste, {
+      members: [
+        { username: "KAURA20", displayName: "Amandeep Kaur" },
+        { username: "S.KAUR97", displayName: "S. Kaur" },
+      ],
+      decoratedByBase: new Map([
+        ["CZ02B04", "CZ02B04 (Left)"],
+        ["CZ02B10", "CZ02B10P"],
+      ]),
+    });
+
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows[0]).toMatchObject({
+      username: "KAURA20",
+      station: "CZ02B04 (Left)",
+      baseStation: "CZ02B04",
+    });
+    expect(parsed.rows[1]).toMatchObject({
+      username: "S.KAUR97",
+      station: "CZ02B10P",
+      baseStation: "CZ02B10",
+    });
+    expect(parsed.unmatchedNames).toEqual(["Unknown Person"]);
+  });
 });
