@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   ArrowUpDown,
   CheckCircle2,
   Clock,
@@ -117,6 +119,7 @@ export function BreakPlannerClient({
   const [saving, setSaving] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [liveAutoAllocationEnabled, setLiveAutoAllocationEnabled] = useState<boolean | null>(null);
 
   const [previewPlan, setPreviewPlan] = useState<AllocationResult | null>(null);
   const [selectedSwapIds, setSelectedSwapIds] = useState<string[]>([]);
@@ -136,7 +139,17 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   const [slotFilter, setSlotFilter] = useState<string>("all");
   const [earlyLatePrefs, setEarlyLatePrefs] = useState<Record<string, "early" | "late">>({});
   const [sortBy, setSortBy] = useState<
-    "default" | "station_asc" | "station_desc" | "new_station_asc" | "username_asc"
+    | "default"
+    | "missing_first"
+    | "break1_asc"
+    | "break1_desc"
+    | "station_asc"
+    | "station_desc"
+    | "new_station_asc"
+    | "new_station_desc"
+    | "username_asc"
+    | "username_desc"
+    | "shift_asc"
   >("default");
   const [pairBreaks, setPairBreaks] = useState(true);
   const [showStationModal, setShowStationModal] = useState(false);
@@ -231,6 +244,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           { data: prefRows },
           { data: reqRows },
           { data: groupRows },
+          { data: autoAllocSetting },
         ] = await Promise.all([
           supabase
             .from("shift_members")
@@ -246,6 +260,12 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
             .from("friend_groups")
             .select("*, members:friend_group_members(employee_id)")
             .or(`shift_id.is.null,shift_id.eq.${loadedShift.id}`),
+          supabase
+            .from("settings")
+            .select("value")
+            .is("chamber_id", null)
+            .eq("key", "auto_allocation_enabled")
+            .maybeSingle(),
         ]);
 
         if (mErr) {
@@ -260,6 +280,11 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         setPreferences((prefRows ?? []) as PreferenceRow[]);
         setRequirements((reqRows ?? []) as RequirementRow[]);
         setFriendGroups((groupRows ?? []) as FriendGroupRow[]);
+        if (autoAllocSetting && autoAllocSetting.value !== undefined) {
+          setLiveAutoAllocationEnabled(Boolean(autoAllocSetting.value));
+        } else {
+          setLiveAutoAllocationEnabled(null);
+        }
 
         if (loadedMembers.length > 0) {
           const { data: asgnRows, error: aErr } = await supabase
@@ -347,7 +372,8 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   );
 
   const maxSlotDiff = Number(shift?.settings?.max_slot_diff ?? DEFAULT_ALLOCATION_CONFIG.maxSlotDiff);
-  const autoAllocationEnabled = Boolean(shift?.settings?.auto_allocation_enabled ?? false);
+  const autoAllocationEnabled =
+    liveAutoAllocationEnabled ?? Boolean(shift?.settings?.auto_allocation_enabled ?? false);
 
   const currentBalances = useMemo(() => {
     const f: Record<SlotPosition, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
@@ -407,6 +433,37 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     [earlyLatePrefs, preferences]
   );
 
+  const getMemberPositions = useCallback(
+    (m: ShiftMemberWithEmployee) => {
+      const preview = previewPlan?.assignments.find((a) => a.shiftMemberId === m.id);
+      const existing = assignmentByMember.get(m.id);
+      const pos1 =
+        preview?.firstPosition ??
+        (existing?.first ? slotById.get(existing.first.slot_id)?.position : null) ??
+        null;
+      const pos2 =
+        preview?.secondPosition ??
+        (existing?.second ? slotById.get(existing.second.slot_id)?.position : null) ??
+        null;
+      return { pos1, pos2 };
+    },
+    [previewPlan, assignmentByMember, slotById]
+  );
+
+  const missingBreakSummary = useMemo(() => {
+    let missingAny = 0;
+    let missingFirst = 0;
+    let missingSecond = 0;
+    for (const m of mainMembers) {
+      const { pos1, pos2 } = getMemberPositions(m);
+      if (pos1 === null) missingFirst += 1;
+      if (pos2 === null) missingSecond += 1;
+      if (pos1 === null || pos2 === null) missingAny += 1;
+    }
+    const missingTenPm = tenPmMembers.filter((m) => !assignmentByMember.get(m.id)?.second).length;
+    return { missingAny, missingFirst, missingSecond, missingTenPm };
+  }, [mainMembers, tenPmMembers, getMemberPositions, assignmentByMember]);
+
   const filteredMainMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = mainMembers.filter((m) => {
@@ -420,19 +477,10 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       }
 
       if (slotFilter !== "all") {
-        const preview = previewPlan?.assignments.find((a) => a.shiftMemberId === m.id);
-        const existing = assignmentByMember.get(m.id);
-        const pos1 =
-          preview?.firstPosition ??
-          (existing?.first ? slotById.get(existing.first.slot_id)?.position : null) ??
-          null;
-        const pos2 =
-          preview?.secondPosition ??
-          (existing?.second ? slotById.get(existing.second.slot_id)?.position : null) ??
-          null;
+        const { pos1, pos2 } = getMemberPositions(m);
 
         if (slotFilter === "unassigned") {
-          if (pos1 !== null) return false;
+          if (pos1 !== null && pos2 !== null) return false;
         } else if (slotFilter === "prefs_mismatch") {
           const wanted = getEffectivePref(m.employee_id);
           if (wanted === null || pos1 === null || doesPreferenceMatch(wanted, pos1)) return false;
@@ -467,14 +515,43 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       return desc ? -cmp : cmp;
     };
 
+    const tieBreak = (a: ShiftMemberWithEmployee, b: ShiftMemberWithEmployee) => {
+      const st = compareStation(a.new_station ?? a.station, b.new_station ?? b.station);
+      if (st !== 0) return st;
+      return a.employee.username.localeCompare(b.employee.username);
+    };
+
     return [...filtered].sort((a, b) => {
-      if (sortBy === "station_asc") return compareStation(a.station, b.station);
-      if (sortBy === "station_desc") return compareStation(a.station, b.station, true);
-      if (sortBy === "new_station_asc") return compareStation(a.new_station, b.new_station);
+      if (sortBy === "missing_first") {
+        const aPos = getMemberPositions(a);
+        const bPos = getMemberPositions(b);
+        const aMissing = aPos.pos1 === null ? 0 : aPos.pos2 === null ? 1 : 2;
+        const bMissing = bPos.pos1 === null ? 0 : bPos.pos2 === null ? 1 : 2;
+        if (aMissing !== bMissing) return aMissing - bMissing;
+        return tieBreak(a, b);
+      }
+      if (sortBy === "break1_asc" || sortBy === "break1_desc") {
+        const aP = getMemberPositions(a).pos1;
+        const bP = getMemberPositions(b).pos1;
+        if (aP === null && bP === null) return tieBreak(a, b);
+        if (aP === null) return 1;
+        if (bP === null) return -1;
+        if (aP !== bP) return sortBy === "break1_asc" ? aP - bP : bP - aP;
+        return tieBreak(a, b);
+      }
+      if (sortBy === "station_asc") return compareStation(a.station, b.station) || tieBreak(a, b);
+      if (sortBy === "station_desc") return compareStation(a.station, b.station, true) || tieBreak(a, b);
+      if (sortBy === "new_station_asc") return compareStation(a.new_station, b.new_station) || tieBreak(a, b);
+      if (sortBy === "new_station_desc") return compareStation(a.new_station, b.new_station, true) || tieBreak(a, b);
       if (sortBy === "username_asc") return a.employee.username.localeCompare(b.employee.username);
+      if (sortBy === "username_desc") return b.employee.username.localeCompare(a.employee.username);
+      if (sortBy === "shift_asc") {
+        const sCmp = a.shift_type.localeCompare(b.shift_type);
+        return sCmp !== 0 ? sCmp : tieBreak(a, b);
+      }
       return 0;
     });
-  }, [mainMembers, searchQuery, slotFilter, sortBy, previewPlan, assignmentByMember, slotById, getEffectivePref]);
+  }, [mainMembers, searchQuery, slotFilter, sortBy, getMemberPositions, getEffectivePref]);
 
   const preferenceSummary = useMemo(() => {
     const byPos = new Map<SlotPosition, { total: number; mismatched: number }>();
@@ -687,13 +764,198 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     }
   }
 
+  function recomputePreviewPlan(
+    current: AllocationResult,
+    nextAssignments: AllocationResult["assignments"]
+  ): AllocationResult {
+    const f: Record<SlotPosition, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    const s: Record<SlotPosition, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    for (const a of nextAssignments) {
+      if (a.shiftType.toLowerCase() === "infill") continue;
+      if (a.firstPosition) f[a.firstPosition] += 1;
+      if (a.secondPosition) s[a.secondPosition] += 1;
+    }
+    const firstHalfBalance = computeHalfBalance(f, maxSlotDiff);
+    const secondHalfBalance = computeHalfBalance(s, maxSlotDiff);
+    const nonBalanceConflicts = current.conflicts.filter((c) => c.kind !== "balance_exceeded");
+    const balanceConflicts: AllocationResult["conflicts"] = [];
+    for (const pos of firstHalfBalance.outOfBalancePositions) {
+      balanceConflicts.push({
+        kind: "balance_exceeded",
+        half: 1,
+        position: pos,
+        count: firstHalfBalance.counts[pos],
+        average: firstHalfBalance.average,
+        message: `1st break slot ${firstLabels[pos - 1] ?? `Slot ${pos}`} has ${firstHalfBalance.counts[pos]} (avg ${firstHalfBalance.average}, limit ±${maxSlotDiff}). Manager confirmation required.`,
+      });
+    }
+    for (const pos of secondHalfBalance.outOfBalancePositions) {
+      balanceConflicts.push({
+        kind: "balance_exceeded",
+        half: 2,
+        position: pos,
+        count: secondHalfBalance.counts[pos],
+        average: secondHalfBalance.average,
+        message: `2nd break slot ${secondLabels[pos - 1] ?? `Slot ${pos}`} has ${secondHalfBalance.counts[pos]} (avg ${secondHalfBalance.average}, limit ±${maxSlotDiff}). Manager confirmation required.`,
+      });
+    }
+    return {
+      ...current,
+      assignments: nextAssignments,
+      firstHalfBalance,
+      secondHalfBalance,
+      conflicts: [...nonBalanceConflicts, ...balanceConflicts],
+    };
+  }
+
+  async function handleClearBreak(
+    member: ShiftMemberWithEmployee,
+    breaks: (1 | 2)[]
+  ) {
+    if (previewPlan) {
+      const nextAssignments = previewPlan.assignments.map((a) => {
+        if (a.shiftMemberId !== member.id) return a;
+        return {
+          ...a,
+          firstPosition: breaks.includes(1) ? null : a.firstPosition,
+          secondPosition: breaks.includes(2) ? null : a.secondPosition,
+          firstMinutes: breaks.includes(1) ? 0 : a.firstMinutes,
+          secondMinutes: breaks.includes(2) ? 0 : a.secondMinutes,
+          source: "manual" as const,
+          reason:
+            breaks.length === 2
+              ? "Cleared breaks in preview"
+              : `Cleared break ${breaks[0]} in preview`,
+        };
+      });
+      setPreviewPlan(recomputePreviewPlan(previewPlan, nextAssignments));
+      setStatusBanner(
+        breaks.length === 2
+          ? `Preview updated: cleared breaks for ${member.employee.username}. Click Apply Plan to save.`
+          : `Preview updated: cleared break ${breaks[0]} for ${member.employee.username}. Click Apply Plan to save.`
+      );
+      return;
+    }
+
+    const existingAssign = assignmentByMember.get(member.id);
+    const prevFirst = existingAssign?.first;
+    const prevSecond = existingAssign?.second;
+
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setSaving(true);
+    try {
+      const { error: delErr } = await supabase
+        .from("assignments")
+        .delete()
+        .eq("shift_member_id", member.id)
+        .in("break_no", breaks);
+      if (delErr) {
+        setErrorBanner(delErr.message);
+        return;
+      }
+
+      const label =
+        breaks.length === 2
+          ? `Cleared breaks for ${member.employee.username}`
+          : `Cleared ${member.employee.username} break ${breaks[0]}`;
+      setStatusBanner(`${label}.`);
+
+      if ((breaks.includes(1) && prevFirst) || (breaks.includes(2) && prevSecond)) {
+        pushPlannerUndo(label, async () => {
+          let expectedVersion = member.version;
+          if (breaks.includes(1) && prevFirst) {
+            const { error: undoErr } = await supabase.rpc("override_assignment", {
+              p_shift_member_id: member.id,
+              p_expected_version: expectedVersion,
+              p_break_no: 1,
+              p_slot_id: prevFirst.slot_id,
+              p_minutes: prevFirst.minutes,
+              p_source: prevFirst.source,
+              p_reason: "Undo clear break 1",
+              p_request_id: makeRequestId("undo_clear_b1"),
+            });
+            if (undoErr) throw new Error(undoErr.message);
+            expectedVersion += 1;
+          }
+          if (breaks.includes(2) && prevSecond) {
+            const { error: undoErr } = await supabase.rpc("override_assignment", {
+              p_shift_member_id: member.id,
+              p_expected_version: expectedVersion,
+              p_break_no: 2,
+              p_slot_id: prevSecond.slot_id,
+              p_minutes: prevSecond.minutes,
+              p_source: prevSecond.source,
+              p_reason: "Undo clear break 2",
+              p_request_id: makeRequestId("undo_clear_b2"),
+            });
+            if (undoErr) throw new Error(undoErr.message);
+          }
+        });
+      }
+
+      await loadPlannerData(shiftDate, selectedChamberId);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleAssignPairedSlot(
     member: ShiftMemberWithEmployee,
     position: SlotPosition
   ) {
+    const { pos1 } = getMemberPositions(member);
+    if (pos1 === position) {
+      await handleClearBreak(member, pairBreaks ? [1, 2] : [1]);
+      return;
+    }
+
     const slot1 = slotByKey.get(`1:${position}`);
     const slot2 = slotByKey.get(`2:${position}`);
     if (!slot1) return;
+
+    if (previewPlan) {
+      const nextAssignments = previewPlan.assignments.some((a) => a.shiftMemberId === member.id)
+        ? previewPlan.assignments.map((a) =>
+            a.shiftMemberId === member.id
+              ? {
+                  ...a,
+                  firstPosition: position,
+                  secondPosition: pairBreaks ? position : a.secondPosition,
+                  firstMinutes: slot1.minutes,
+                  secondMinutes: pairBreaks && slot2 ? slot2.minutes : a.secondMinutes,
+                  source: "manual" as const,
+                  reason: pairBreaks
+                    ? `Manual override in preview to ${formatLondonTime(slot1.starts_at)}${slot2 ? ` / ${formatLondonTime(slot2.starts_at)}` : ""}`
+                    : `Manual override in preview to ${formatLondonTime(slot1.starts_at)}`,
+                }
+              : a
+          )
+        : [
+            ...previewPlan.assignments,
+            {
+              shiftMemberId: member.id,
+              employeeId: member.employee_id,
+              username: member.employee.username,
+              shiftType: member.shift_type,
+              firstPosition: position,
+              secondPosition: pairBreaks && slot2 ? position : null,
+              firstMinutes: slot1.minutes,
+              secondMinutes: pairBreaks && slot2 ? slot2.minutes : 0,
+              source: "manual" as const,
+              reason: `Manual override in preview to ${formatLondonTime(slot1.starts_at)}`,
+              burdenScore: 0,
+            },
+          ];
+      setPreviewPlan(recomputePreviewPlan(previewPlan, nextAssignments));
+      setStatusBanner(
+        pairBreaks && slot2
+          ? `Preview updated: ${member.employee.username} → ${formatLondonTime(slot1.starts_at)} / ${formatLondonTime(slot2.starts_at)}. Click Apply Plan to save.`
+          : `Preview updated: ${member.employee.username} 1st break → ${formatLondonTime(slot1.starts_at)}. Click Apply Plan to save.`
+      );
+      return;
+    }
+
     setErrorBanner(null);
     setStatusBanner(null);
     setSaving(true);
@@ -781,6 +1043,46 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   ) {
     const slot = slotByKey.get(`${breakNo}:${position}`);
     if (!slot) return;
+
+    if (previewPlan) {
+      const nextMinutes = minutes ?? (member.shift_type.toLowerCase() === "10pm" ? 50 : slot.minutes);
+      const nextAssignments = previewPlan.assignments.some((a) => a.shiftMemberId === member.id)
+        ? previewPlan.assignments.map((a) =>
+            a.shiftMemberId === member.id
+              ? {
+                  ...a,
+                  firstPosition: breakNo === 1 ? position : a.firstPosition,
+                  secondPosition: breakNo === 2 ? position : a.secondPosition,
+                  firstMinutes: breakNo === 1 ? nextMinutes : a.firstMinutes,
+                  secondMinutes: breakNo === 2 ? nextMinutes : a.secondMinutes,
+                  source: "manual" as const,
+                  reason: `Manual override in preview (B${breakNo} → ${formatLondonTime(slot.starts_at)})`,
+                }
+              : a
+          )
+        : [
+            ...previewPlan.assignments,
+            {
+              shiftMemberId: member.id,
+              employeeId: member.employee_id,
+              username: member.employee.username,
+              shiftType: member.shift_type,
+              firstPosition: breakNo === 1 ? position : null,
+              secondPosition: breakNo === 2 ? position : null,
+              firstMinutes: breakNo === 1 ? nextMinutes : 0,
+              secondMinutes: breakNo === 2 ? nextMinutes : 0,
+              source: "manual" as const,
+              reason: `Manual override in preview (B${breakNo} → ${formatLondonTime(slot.starts_at)})`,
+              burdenScore: 0,
+            },
+          ];
+      setPreviewPlan(recomputePreviewPlan(previewPlan, nextAssignments));
+      setStatusBanner(
+        `Preview updated: ${member.employee.username} break ${breakNo} → ${formatLondonTime(slot.starts_at)}. Click Apply Plan to save.`
+      );
+      return;
+    }
+
     const existingAssign = assignmentByMember.get(member.id);
     const prevAsgn = breakNo === 1 ? existingAssign?.first : existingAssign?.second;
     setErrorBanner(null);
@@ -931,6 +1233,48 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     if (idsToSwap.length < 2) return;
     setErrorBanner(null);
     setStatusBanner(null);
+
+    if (previewPlan) {
+      const selected = idsToSwap
+        .map((id) => members.find((m) => m.id === id))
+        .filter((m): m is ShiftMemberWithEmployee => Boolean(m));
+      const previewById = new Map(previewPlan.assignments.map((a) => [a.shiftMemberId, a]));
+      const updates = new Map<
+        string,
+        {
+          firstPosition: SlotPosition | null;
+          secondPosition: SlotPosition | null;
+          firstMinutes: number;
+          secondMinutes: number;
+        }
+      >();
+      for (let i = 0; i < selected.length; i++) {
+        const target = selected[i];
+        const donor = selected[(i + 1) % selected.length];
+        const donorPreview = previewById.get(donor.id);
+        if (!donorPreview) continue;
+        updates.set(target.id, {
+          firstPosition: donorPreview.firstPosition,
+          secondPosition: donorPreview.secondPosition,
+          firstMinutes: donorPreview.firstMinutes,
+          secondMinutes: donorPreview.secondMinutes,
+        });
+      }
+      if (updates.size < 2) {
+        setErrorBanner("Select people who already have assigned breaks in the preview to swap.");
+        return;
+      }
+      const swapReason = `Swapped in preview: ${selected.map((s) => s.employee.username).join(" ↔ ")}`;
+      const nextAssignments = previewPlan.assignments.map((a) => {
+        const u = updates.get(a.shiftMemberId);
+        return u ? { ...a, ...u, source: "manual" as const, reason: swapReason } : a;
+      });
+      setPreviewPlan(recomputePreviewPlan(previewPlan, nextAssignments));
+      setSelectedSwapIds([]);
+      setStatusBanner(`${swapReason}. Click Apply Plan to save.`);
+      return;
+    }
+
     setSaving(true);
 
     try {
@@ -1420,35 +1764,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
               </span>
             </div>
             <div className="grid grid-cols-5 gap-2">
-              {([
-            { key: "early" as const, label: "Early", stat: preferenceSummary.earlyStat },
-            { key: "late" as const, label: "Late", stat: preferenceSummary.lateStat },
-          ]).map(({ key, label, stat }) => {
-            if (stat.total === 0) return null;
-            const filterKey = `pref:${key}`;
-            const active = slotFilter === filterKey;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSlotFilter((prev) => (prev === filterKey ? "all" : filterKey))}
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition ${
-                  active
-                    ? "border-slate-900 bg-slate-900 text-white"
-                    : stat.mismatched > 0
-                    ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
-                    : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
-                }`}
-              >
-                <span>{label}:</span>
-                <span>{stat.total}</span>
-                {stat.mismatched > 0 && (
-                  <span className="text-[10px] opacity-85">({stat.mismatched} swap?)</span>
-                )}
-              </button>
-            );
-          })}
-          {POSITIONS.map((pos, idx) => {
+              {POSITIONS.map((pos, idx) => {
                 const slot = slotByKey.get(`${half.breakNo}:${pos}`);
                 const count = half.stats.counts[pos];
                 const bad = half.stats.outOfBalancePositions.includes(pos);
@@ -1606,7 +1922,9 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
               >
                 <option value="all">Slot: All</option>
-                <option value="unassigned">Slot: Unassigned</option>
+                <option value="unassigned">
+                  Missing break ({missingBreakSummary.missingAny})
+                </option>
                 {preferenceSummary.totalMismatched > 0 && (
                   <option value="prefs_mismatch">
                     Prefs: Mismatched ({preferenceSummary.totalMismatched})
@@ -1624,6 +1942,33 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 ))}
               </select>
 
+              {mainMembers.length > 0 && (
+                missingBreakSummary.missingAny > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSlotFilter((prev) => (prev === "unassigned" ? "all" : "unassigned"))
+                    }
+                    title={`${missingBreakSummary.missingFirst} missing 1st break · ${missingBreakSummary.missingSecond} missing 2nd break`}
+                    className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border px-3 text-xs font-bold transition ${
+                      slotFilter === "unassigned"
+                        ? "border-amber-700 bg-amber-700 text-white"
+                        : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                    }`}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Missing break: {missingBreakSummary.missingAny}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>All breaks assigned</span>
+                  </span>
+                )
+              )}
+
               <select
                 aria-label="Sort break planner rows"
                 value={sortBy}
@@ -1631,10 +1976,22 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
               >
                 <option value="default">Sort: Default</option>
-                <option value="station_asc">Sort: Station (A → Z)</option>
-                <option value="station_desc">Sort: Station (Z → A)</option>
-                <option value="new_station_asc">Sort: Current Station (A → Z)</option>
-                <option value="username_asc">Sort: Username (A → Z)</option>
+                <optgroup label="Break">
+                  <option value="missing_first">Missing break first</option>
+                  <option value="break1_asc">1st Break (Early → Late)</option>
+                  <option value="break1_desc">1st Break (Late → Early)</option>
+                </optgroup>
+                <optgroup label="Station">
+                  <option value="station_asc">Station (A → Z)</option>
+                  <option value="station_desc">Station (Z → A)</option>
+                  <option value="new_station_asc">Current Station (A → Z)</option>
+                  <option value="new_station_desc">Current Station (Z → A)</option>
+                </optgroup>
+                <optgroup label="Staff">
+                  <option value="username_asc">Username (A → Z)</option>
+                  <option value="username_desc">Username (Z → A)</option>
+                  <option value="shift_asc">Shift type (A → Z)</option>
+                </optgroup>
               </select>
 
               <button
@@ -1865,33 +2222,108 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
                   <tr>
                     <th className="no-print px-3 py-3 w-10">Swap</th>
-                    <th className="px-4 py-3">Username</th>
+                    <th className="px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((prev) => (prev === "username_asc" ? "username_desc" : "username_asc"))
+                        }
+                        className={`inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900 ${
+                          sortBy === "username_asc" || sortBy === "username_desc" ? "text-slate-900" : ""
+                        }`}
+                      >
+                        <span>Username</span>
+                        {sortBy === "username_asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : sortBy === "username_desc" ? (
+                          <ArrowDown className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-50" />
+                        )}
+                      </button>
+                    </th>
                     <th className="px-3 py-3">
                       <button
                         type="button"
                         onClick={() =>
                           setSortBy((prev) => (prev === "station_asc" ? "station_desc" : "station_asc"))
                         }
-                        className="inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900"
+                        className={`inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900 ${
+                          sortBy === "station_asc" || sortBy === "station_desc" ? "text-slate-900" : ""
+                        }`}
                       >
                         <span>Station</span>
-                        <ArrowUpDown className="h-3 w-3" />
+                        {sortBy === "station_asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : sortBy === "station_desc" ? (
+                          <ArrowDown className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-50" />
+                        )}
                       </button>
                     </th>
                     <th className="px-3 py-3">
                       <button
                         type="button"
                         onClick={() =>
-                          setSortBy((prev) => (prev === "new_station_asc" ? "default" : "new_station_asc"))
+                          setSortBy((prev) =>
+                            prev === "new_station_asc" ? "new_station_desc" : "new_station_asc"
+                          )
                         }
-                        className="inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900"
+                        className={`inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900 ${
+                          sortBy === "new_station_asc" || sortBy === "new_station_desc"
+                            ? "text-slate-900"
+                            : ""
+                        }`}
                       >
                         <span>Current Station</span>
-                        <ArrowUpDown className="h-3 w-3" />
+                        {sortBy === "new_station_asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : sortBy === "new_station_desc" ? (
+                          <ArrowDown className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-50" />
+                        )}
                       </button>
                     </th>
-                    <th className="px-3 py-3">Shift</th>
-                    <th className="px-4 py-3">1st Break (tap to assign)</th>
+                    <th className="px-3 py-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((prev) => (prev === "shift_asc" ? "default" : "shift_asc"))
+                        }
+                        className={`inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900 ${
+                          sortBy === "shift_asc" ? "text-slate-900" : ""
+                        }`}
+                      >
+                        <span>Shift</span>
+                        {sortBy === "shift_asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-50" />
+                        )}
+                      </button>
+                    </th>
+                    <th className="px-4 py-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSortBy((prev) => (prev === "break1_asc" ? "break1_desc" : "break1_asc"))
+                        }
+                        className={`inline-flex items-center gap-1 font-semibold uppercase tracking-wide hover:text-slate-900 ${
+                          sortBy === "break1_asc" || sortBy === "break1_desc" ? "text-slate-900" : ""
+                        }`}
+                      >
+                        <span>1st Break (tap again to clear)</span>
+                        {sortBy === "break1_asc" ? (
+                          <ArrowUp className="h-3 w-3" />
+                        ) : sortBy === "break1_desc" ? (
+                          <ArrowDown className="h-3 w-3" />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 opacity-50" />
+                        )}
+                      </button>
+                    </th>
                     <th className="px-4 py-3">2nd Break</th>
                     <th className="px-4 py-3">Note</th>
                   </tr>
@@ -1914,8 +2346,19 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                       const reason = preview?.reason ?? existing?.first?.reason ?? "—";
                       const isChecked = selectedSwapIds.includes(m.id);
 
+                      const isMissingBreak = pos1 === null || pos2 === null;
+
                       return (
-                        <tr key={m.id} className={preview ? "bg-emerald-50/30" : "hover:bg-slate-50"}>
+                        <tr
+                          key={m.id}
+                          className={
+                            isMissingBreak
+                              ? "bg-amber-50/40 hover:bg-amber-50/70"
+                              : preview
+                              ? "bg-emerald-50/30"
+                              : "hover:bg-slate-50"
+                          }
+                        >
                           <td className="no-print px-3 py-2.5">
                             <input
                               type="checkbox"
@@ -1968,17 +2411,22 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                               </span>
                             )}
                           </td>
-                          <td className="px-4 py-2.5">
-                            <div className="flex flex-wrap gap-1">
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <div className="flex flex-nowrap gap-1">
                               {POSITIONS.map((p, i) => (
                                 <button
                                   key={p}
                                   type="button"
                                   disabled={saving}
-                                  onClick={() => handleAssignPairedSlot(m, p)}
-                                  className={`min-h-[34px] rounded px-2 font-mono text-xs font-semibold transition ${
+                                  title={
                                     pos1 === p
-                                      ? "bg-slate-900 text-white shadow-xs"
+                                      ? "Click again to clear this break"
+                                      : `Assign ${firstLabels[i]}`
+                                  }
+                                  onClick={() => handleAssignPairedSlot(m, p)}
+                                  className={`shrink-0 whitespace-nowrap min-h-[34px] rounded px-2 font-mono text-xs font-semibold transition ${
+                                    pos1 === p
+                                      ? "bg-slate-900 text-white shadow-xs hover:bg-slate-700"
                                       : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                                   }`}
                                 >
@@ -1987,12 +2435,16 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                               ))}
                             </div>
                           </td>
-                          <td className="px-4 py-2.5">
+                          <td className="px-4 py-2.5 whitespace-nowrap">
                             <select
                               value={pos2 ?? ""}
-                              onChange={(e) =>
-                                e.target.value && handleAssignSlot(m, 2, Number(e.target.value) as SlotPosition)
-                              }
+                              onChange={(e) => {
+                                if (!e.target.value) {
+                                  if (pos2 !== null) handleClearBreak(m, [2]);
+                                  return;
+                                }
+                                handleAssignSlot(m, 2, Number(e.target.value) as SlotPosition);
+                              }}
                               className="min-h-[34px] rounded border border-slate-300 bg-white px-2 font-mono text-xs font-semibold"
                             >
                               <option value="">—</option>
@@ -2001,7 +2453,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                               ))}
                             </select>
                           </td>
-                          <td className="px-4 py-2.5 text-xs text-slate-600">
+                          <td className="px-4 py-2.5 text-xs text-slate-600 max-w-[220px]">
                             {(() => {
                               const wanted = getEffectivePref(m.employee_id);
                               const mismatch =

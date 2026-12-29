@@ -489,6 +489,20 @@ export function ShiftSetupClient({
       return;
     }
 
+    // Track non-standard finish times so we can save expected_end_at after bulk insert.
+    // Standard full-shift finish (06:00, or 04:30 for Infill) stays blank ("Full shift").
+    const finishByUsername = new Map<string, string>();
+    for (const row of readyRows) {
+      if (row.finishTime) {
+        const isStandardFull =
+          row.finishTime === "06:00" ||
+          (row.shiftType.toLowerCase() === "infill" && row.finishTime === "04:30");
+        if (!isStandardFull) {
+          finishByUsername.set(row.username, row.finishTime);
+        }
+      }
+    }
+
     // Group rows by target chamber: AZ -> Ambient, CZ -> Chill, else selected chamber
     const batches = new Map<string, { chamberName: string; items: { username: string; display_name: string | null; station: string | null; shift_type: string; arrived: boolean }[] }>();
     for (const row of readyRows) {
@@ -512,6 +526,7 @@ export function ShiftSetupClient({
       let totalDuplicates = 0;
       let totalUnknown = 0;
       let totalInvalid = 0;
+      let totalFinishSet = 0;
       const summaryParts: string[] = [];
 
       for (const [chamberId, batch] of batches.entries()) {
@@ -533,16 +548,47 @@ export function ShiftSetupClient({
           duplicates: number;
           unknown: number;
           invalid: number;
+          results?: {
+            status: string;
+            employee?: { username?: string };
+            member?: { id: string; version: number };
+          }[];
         };
         totalAdded += summary.added;
         totalDuplicates += summary.duplicates;
         totalUnknown += summary.unknown;
         totalInvalid += summary.invalid;
         summaryParts.push(`${summary.added} to ${batch.chamberName}`);
+
+        // Apply any early/non-standard finish times parsed from the Google Sheet
+        if (finishByUsername.size > 0 && Array.isArray(summary.results)) {
+          for (const res of summary.results) {
+            if (res.status !== "added" || !res.member) continue;
+            const uname = res.employee?.username ? normalizeUsername(res.employee.username) : null;
+            if (!uname) continue;
+            const hhmm = finishByUsername.get(uname);
+            if (!hhmm) continue;
+            const hour = Number(hhmm.split(":")[0]);
+            const targetDate = hour >= 12 ? shiftStartDate : shiftDate;
+            const endIso = londonLocalToDate(targetDate, hhmm).toISOString();
+            const { error: finishErr } = await supabase.rpc("live_action", {
+              p_shift_member_id: res.member.id,
+              p_expected_version: res.member.version,
+              p_action: "set_overtime",
+              p_new_end_at: endIso,
+              p_reason: `Imported finish time ${hhmm} from Google Sheet`,
+              p_request_id: makeRequestId(`bulk_finish_${uname}`),
+            });
+            if (!finishErr) {
+              totalFinishSet += 1;
+            }
+          }
+        }
       }
 
+      const finishNote = totalFinishSet > 0 ? `, ${totalFinishSet} finish time(s) set` : "";
       setStatusBanner(
-        `Imported ${totalAdded} staff (${summaryParts.join(", ")}; ${totalDuplicates} duplicates skipped, ${totalUnknown} unknown, ${totalInvalid} invalid).`
+        `Imported ${totalAdded} staff (${summaryParts.join(", ")}${finishNote}; ${totalDuplicates} duplicates skipped, ${totalUnknown} unknown, ${totalInvalid} invalid).`
       );
       setPasteText("");
       await loadShiftAndMembers(shiftDate, selectedChamberId);
@@ -1262,16 +1308,19 @@ on conflict do nothing;`}
           <div className="mt-5 space-y-4">
             <div>
               <label htmlFor="paste-input" className="mb-1.5 block text-sm font-semibold text-slate-800">
-                Paste usernames (one per line, CSV, or spreadsheet columns)
+                Paste from Google Sheet (full rows with start &amp; finish times, or usernames one per line)
               </label>
               <textarea
                 id="paste-input"
                 rows={5}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder={"TEST001\t\tST01 (Left)\nTEST002\t\tST02 (Left)\nTEST003, Alex Picker, 8pm"}
+                placeholder={"d.iyeoluwa\t\tAZ02B05 (Left)\tOK\t5 - 23:40 & 03:40\t18:00\t6:00\nKAURSUK\t\tAZ02B13 (Left)\tOK\t3 - 22:20 & 02:20\t19:00\t6:00\ni.ayoola\t\tAZ02B21 (Left)\tOK\t1 - 21:00 & 01:00\tNot Rostered\tNot Rostered"}
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 font-mono text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
+              <p className="mt-1 text-xs text-slate-500">
+                Tip: rows marked <span className="font-semibold text-slate-700">Not Rostered</span> (or blank start) use the selected Shift type above ({formatShiftTypeLabel(effectiveDefaultShiftType, shift?.settings)}).
+              </p>
             </div>
 
             {pastePreview && (
@@ -1317,8 +1366,9 @@ on conflict do nothing;`}
                       <tr>
                         <th className="px-3 py-2">Username</th>
                         <th className="px-3 py-2">Station</th>
+                        <th className="px-3 py-2">Start / Shift</th>
+                        <th className="px-3 py-2">Finish</th>
                         <th className="px-3 py-2">Display name</th>
-                        <th className="px-3 py-2">Shift type</th>
                         <th className="px-3 py-2">Status</th>
                       </tr>
                     </thead>
@@ -1336,6 +1386,9 @@ on conflict do nothing;`}
                               selectedChamber &&
                               stationChamber.toLowerCase() !== selectedChamber.name.toLowerCase()
                           );
+                        const isStandardFullFinish =
+                          row.finishTime === "06:00" ||
+                          (row.shiftType.toLowerCase() === "infill" && row.finishTime === "04:30");
                         return (
                         <tr key={`${row.lineNumber}-${row.username}`}>
                           <td className="px-3 py-1.5 font-mono font-semibold">{row.username}</td>
@@ -1347,8 +1400,34 @@ on conflict do nothing;`}
                               </span>
                             )}
                           </td>
+                          <td className="px-3 py-1.5">
+                            <span className="font-mono uppercase font-semibold text-slate-900">
+                              {formatShiftTypeLabel(row.shiftType, shift?.settings)}
+                            </span>
+                            {row.isNotRostered && (
+                              <span className="ml-1.5 inline-flex rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
+                                default
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-1.5 font-mono">
+                            {row.finishTime ? (
+                              <span
+                                className={
+                                  isStandardFullFinish
+                                    ? "text-slate-600"
+                                    : "rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-900"
+                                }
+                              >
+                                {row.finishTime}
+                              </span>
+                            ) : row.isNotRostered ? (
+                              <span className="font-sans text-slate-400">Not Rostered</span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
                           <td className="px-3 py-1.5 text-slate-600">{row.displayName ?? "—"}</td>
-                          <td className="px-3 py-1.5 uppercase font-semibold">{row.shiftType}</td>
                           <td className="px-3 py-1.5">
                             <span
                               className={`inline-flex rounded-full px-2 py-0.5 font-semibold ${
@@ -1597,6 +1676,14 @@ on conflict do nothing;`}
                           <option value="23:00">23:00 (no break)</option>
                           <option value="02:00">02:00</option>
                           <option value="04:30">04:30</option>
+                          {member.expected_end_at &&
+                            !["22:00", "23:00", "02:00", "04:30"].includes(
+                              formatLondonTime(member.expected_end_at)
+                            ) && (
+                              <option value={formatLondonTime(member.expected_end_at)}>
+                                {formatLondonTime(member.expected_end_at)}
+                              </option>
+                            )}
                         </select>
                       </td>
                       <td className="no-print px-4 py-2.5 text-right">

@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Clock, RefreshCw, Search } from "lucide-react";
+import { CheckCircle2, Clock, Droplets, RefreshCw, Search } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import { formatLondonTime } from "@/lib/london-time";
+import { formatLondonTime, getDefaultShiftDate } from "@/lib/london-time";
 
 interface BreakSlotInfo {
   starts_at: string;
@@ -22,8 +22,17 @@ interface MyBreakResponse {
   shift_type?: string;
   expected_end_at?: string | null;
   gone_at?: string | null;
+  toilet_out_at?: string | null;
   first_break?: BreakSlotInfo | null;
   second_break?: BreakSlotInfo | null;
+}
+
+interface ToggleToiletResponse {
+  status: "out" | "back" | "duplicate" | "invalid" | "unknown" | "no_shift" | "not_on_shift" | "gone_home";
+  username?: string;
+  toilet_out_at?: string | null;
+  back_at?: string | null;
+  message?: string;
 }
 
 const STORAGE_KEY = "bp_my_break_last_username";
@@ -32,6 +41,8 @@ export function MyBreakClient({ initialUsername }: { initialUsername?: string })
   const supabase = useMemo(() => createClient(), []);
   const [username, setUsername] = useState(initialUsername ?? "");
   const [loading, setLoading] = useState(false);
+  const [toiletSaving, setToiletSaving] = useState(false);
+  const [toiletNotice, setToiletNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<MyBreakResponse | null>(null);
   const [checkedAt, setCheckedAt] = useState<string | null>(null);
@@ -45,6 +56,7 @@ export function MyBreakClient({ initialUsername }: { initialUsername?: string })
       }
 
       setError(null);
+      setToiletNotice(null);
       setLoading(true);
       try {
         try {
@@ -55,6 +67,7 @@ export function MyBreakClient({ initialUsername }: { initialUsername?: string })
 
         const { data, error: rpcError } = await supabase.rpc("get_my_break", {
           p_username: clean,
+          p_shift_date: getDefaultShiftDate(),
         });
 
         if (rpcError) {
@@ -89,6 +102,80 @@ export function MyBreakClient({ initialUsername }: { initialUsername?: string })
       // ignore
     }
   }, [initialUsername, lookupBreak]);
+
+  useEffect(() => {
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible" && result?.found && result.username) {
+        lookupBreak(result.username);
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [lookupBreak, result?.found, result?.username]);
+
+  async function handleToggleToilet() {
+    const targetUsername = result?.username ?? username.trim().toUpperCase();
+    if (!targetUsername || !result?.found || result.gone_at) return;
+
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setToiletNotice({ kind: "err", text: "You appear to be offline. Please check your connection and try again." });
+      return;
+    }
+
+    const isCurrentlyOut = Boolean(result.toilet_out_at);
+    const desiredAction = isCurrentlyOut ? "back" : "out";
+
+    setToiletSaving(true);
+    setToiletNotice(null);
+    try {
+      const { data, error: rpcError } = await supabase.rpc("toggle_my_toilet_visit", {
+        p_username: targetUsername,
+        p_action: desiredAction,
+        p_shift_date: getDefaultShiftDate(),
+      });
+
+      if (rpcError) {
+        setToiletNotice({ kind: "err", text: rpcError.message });
+        return;
+      }
+
+      const res = data as ToggleToiletResponse;
+      if (res.status === "out") {
+        const outAt = res.toilet_out_at ?? new Date().toISOString();
+        setResult((prev) => (prev ? { ...prev, toilet_out_at: outAt } : prev));
+        setToiletNotice({
+          kind: "ok",
+          text: `Marked on toilet break at ${formatLondonTime(outAt)}. Managers have been notified.`,
+        });
+      } else if (res.status === "back") {
+        const backAt = res.back_at ?? new Date().toISOString();
+        setResult((prev) => (prev ? { ...prev, toilet_out_at: null } : prev));
+        setToiletNotice({
+          kind: "ok",
+          text: `Marked back at ${formatLondonTime(backAt)}. Managers have been notified.`,
+        });
+      } else if (res.status === "duplicate") {
+        setResult((prev) => (prev ? { ...prev, toilet_out_at: res.toilet_out_at ?? null } : prev));
+        setToiletNotice({
+          kind: "ok",
+          text: res.message ?? "Your toilet break status is already up to date.",
+        });
+      } else {
+        setToiletNotice({
+          kind: "err",
+          text: res.message ?? "Could not update your toilet break right now.",
+        });
+      }
+      setCheckedAt(formatLondonTime(new Date().toISOString()));
+    } catch {
+      setToiletNotice({
+        kind: "err",
+        text: "Could not update toilet break right now. Please try again.",
+      });
+    } finally {
+      setToiletSaving(false);
+    }
+  }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -222,12 +309,79 @@ export function MyBreakClient({ initialUsername }: { initialUsername?: string })
                 Marked as gone home for this shift.
               </div>
             ) : (
-              <div className="grid gap-3">
-                {renderBreakCard("1st Break", result.first_break)}
-                {result.shift_type?.toLowerCase() !== "10pm" &&
-                  result.shift_type?.toLowerCase() !== "infill" &&
-                  renderBreakCard("2nd Break", result.second_break)}
-              </div>
+              <>
+                <div className="grid gap-3">
+                  {renderBreakCard("1st Break", result.first_break)}
+                  {result.shift_type?.toLowerCase() !== "10pm" &&
+                    result.shift_type?.toLowerCase() !== "infill" &&
+                    renderBreakCard("2nd Break", result.second_break)}
+                </div>
+
+                {/* Self-service Toilet Break toggle */}
+                <div
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    result.toilet_out_at
+                      ? "border-sky-300 bg-sky-50"
+                      : "border-slate-200 bg-slate-50"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Droplets className={`h-4 w-4 ${result.toilet_out_at ? "text-sky-700" : "text-slate-600"}`} />
+                      <span className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                        Toilet Break
+                      </span>
+                    </div>
+                    {result.toilet_out_at && (
+                      <span className="rounded-full bg-sky-200 px-2.5 py-0.5 text-[11px] font-semibold text-sky-900">
+                        Out at {formatLondonTime(result.toilet_out_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={toiletSaving || loading}
+                    onClick={handleToggleToilet}
+                    className={`flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-white shadow-xs transition disabled:opacity-60 ${
+                      result.toilet_out_at
+                        ? "bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800"
+                        : "bg-sky-600 hover:bg-sky-700 active:bg-sky-800"
+                    }`}
+                  >
+                    {result.toilet_out_at ? (
+                      <>
+                        <CheckCircle2 className="h-5 w-5" />
+                        <span>{toiletSaving ? "Updating…" : "I'm Back from Toilet"}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Droplets className="h-5 w-5" />
+                        <span>{toiletSaving ? "Updating…" : "Going to Toilet"}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <p className="text-center text-[11px] text-slate-600">
+                    {result.toilet_out_at
+                      ? "Tap when you return to your station to notify managers."
+                      : "Tap when leaving for the toilet so managers are updated automatically."}
+                  </p>
+
+                  {toiletNotice && (
+                    <div
+                      role="status"
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                        toiletNotice.kind === "ok"
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                          : "border-red-200 bg-red-50 text-red-900"
+                      }`}
+                    >
+                      {toiletNotice.text}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
 
             {checkedAt && (

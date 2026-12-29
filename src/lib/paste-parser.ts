@@ -1,7 +1,9 @@
-import { getShiftTypes } from "./shift-types";
+import { getShiftTypes, makeCustomShiftTypeKey } from "./shift-types";
 import type { ShiftSettingsSnapshot } from "./types";
 
 const USERNAME_PATTERN = /^[A-Z0-9][A-Z0-9._-]{1,31}$/;
+const TIME_PATTERN = /^(\d{1,2}):([0-5]\d)$/;
+const NOT_ROSTERED_PATTERN = /^not\s*roa?stered$/i;
 
 const HEADER_WORDS = new Set([
   "username",
@@ -22,6 +24,29 @@ export function isValidUsername(username: string): boolean {
   return USERNAME_PATTERN.test(username);
 }
 
+/**
+ * Normalizes a 24h time string like "6:00" or "18:00" to "HH:MM" ("06:00", "18:00").
+ * Returns null if the token is not a valid HH:MM time.
+ */
+export function normalizeClockTime(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^["']|["']$/g, "");
+  const match = TIME_PATTERN.exec(trimmed);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+/**
+ * Returns true if the cell indicates "Not Rostered" (also tolerating "Not Roastered").
+ */
+export function isNotRosteredText(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return NOT_ROSTERED_PATTERN.test(raw.trim().replace(/^["']|["']$/g, ""));
+}
+
 export type ParsedRowStatus = "ready_existing" | "ready_new" | "duplicate_on_shift" | "duplicate_in_paste" | "unknown_blocked" | "invalid";
 
 export interface ParsedPasteRow {
@@ -31,6 +56,10 @@ export interface ParsedPasteRow {
   displayName: string | null;
   station: string | null;
   shiftType: string;
+  startTime: string | null;
+  finishTime: string | null;
+  usedDefaultStart: boolean;
+  isNotRostered: boolean;
   status: ParsedRowStatus;
   reason?: string;
 }
@@ -74,6 +103,19 @@ function matchShiftType(token: string | undefined, settings?: ShiftSettingsSnaps
     }
   }
   return null;
+}
+
+function matchShiftTypeByStartTime(
+  hhmm: string,
+  settings?: ShiftSettingsSnapshot | null
+): string {
+  const types = getShiftTypes(settings);
+  for (const t of types) {
+    if (normalizeClockTime(t.start_time) === hhmm) {
+      return t.key;
+    }
+  }
+  return makeCustomShiftTypeKey(hhmm);
 }
 
 /**
@@ -127,14 +169,57 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
     let displayName: string | null = null;
     let station: string | null = null;
     let shiftType = defaultShiftType.trim().toLowerCase();
+    let startTime: string | null = null;
+    let finishTime: string | null = null;
+    let usedDefaultStart = true;
+    let isNotRostered = false;
 
     const looksLikeStation = (val: string | undefined): boolean =>
       Boolean(val && /^(AZ|CZ)\d{2}/i.test(val.trim()));
 
-    if (parts.length === 2) {
+    if (parts.length >= 6 && looksLikeStation(parts[2])) {
+      // Full Google Sheet row:
+      // username | note | station | status | break slot | start time | finish time
+      const colNote = parts[1] ?? "";
+      station = parts[2].trim();
+      if (colNote) {
+        const noteType = matchShiftType(colNote, settings);
+        if (!noteType) {
+          displayName = colNote.replace(/^["']|["']$/g, "") || null;
+        }
+      }
+
+      const rawStart = parts[5] ?? "";
+      const rawFinish = parts[6] ?? "";
+      const parsedStart = normalizeClockTime(rawStart);
+      const parsedFinish = normalizeClockTime(rawFinish);
+
+      if (parsedStart) {
+        startTime = parsedStart;
+        shiftType = matchShiftTypeByStartTime(parsedStart, settings);
+        usedDefaultStart = false;
+      } else {
+        const maybeStartType = matchShiftType(rawStart, settings);
+        if (maybeStartType) {
+          shiftType = maybeStartType;
+          usedDefaultStart = false;
+        } else if (isNotRosteredText(rawStart)) {
+          isNotRostered = true;
+          usedDefaultStart = true;
+        }
+      }
+
+      if (parsedFinish) {
+        finishTime = parsedFinish;
+      } else if (isNotRosteredText(rawFinish)) {
+        isNotRostered = true;
+      }
+    } else if (parts.length === 2) {
       const maybeType = matchShiftType(parts[1], settings);
-      if (maybeType) shiftType = maybeType;
-      else if (looksLikeStation(parts[1])) station = parts[1].trim();
+      if (maybeType) {
+        shiftType = maybeType;
+        usedDefaultStart = false;
+      } else if (looksLikeStation(parts[1])) station = parts[1].trim();
       else displayName = parts[1].replace(/^["']|["']$/g, "") || null;
     } else if (parts.length >= 3) {
       const col2 = parts[1] ?? "";
@@ -145,14 +230,18 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
       if (looksLikeStation(col3)) {
         // Google Sheet 3-column format: username | optional note | station
         station = col3.trim();
-        if (maybeSecondType) shiftType = maybeSecondType;
-        else if (col2) displayName = col2.replace(/^["']|["']$/g, "") || null;
+        if (maybeSecondType) {
+          shiftType = maybeSecondType;
+          usedDefaultStart = false;
+        } else if (col2) displayName = col2.replace(/^["']|["']$/g, "") || null;
       } else if (maybeThirdType) {
         if (looksLikeStation(col2)) station = col2.trim();
         else displayName = col2.replace(/^["']|["']$/g, "") || null;
         shiftType = maybeThirdType;
+        usedDefaultStart = false;
       } else if (maybeSecondType) {
         shiftType = maybeSecondType;
+        usedDefaultStart = false;
         if (looksLikeStation(col3)) station = col3.trim();
         else displayName = col3.replace(/^["']|["']$/g, "") || null;
       } else {
@@ -168,6 +257,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "invalid",
         reason: "Use 2–32 letters, numbers, '.', '_' or '-'.",
       });
@@ -182,6 +275,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "duplicate_in_paste",
         reason: "Repeated in this paste.",
       });
@@ -197,6 +294,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "duplicate_on_shift",
         reason: "Already on this shift.",
       });
@@ -211,6 +312,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "ready_existing",
       });
     } else if (autoCreateEmployees) {
@@ -221,6 +326,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "ready_new",
         reason: "Will create new staff profile.",
       });
@@ -232,6 +341,10 @@ export function parsePasteInput(options: ParsePasteOptions): ParsePasteResult {
         displayName,
         station,
         shiftType,
+        startTime,
+        finishTime,
+        usedDefaultStart,
+        isNotRostered,
         status: "unknown_blocked",
         reason: "Not found in staff directory.",
       });

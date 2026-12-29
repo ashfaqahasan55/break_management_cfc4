@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  History,
   LogOut,
   Play,
   Plus,
@@ -95,6 +96,37 @@ interface ChamberMoveRow {
   undone: boolean;
 }
 
+interface StationChangeRow {
+  id: string;
+  shift_member_id: string;
+  username: string;
+  display_name: string | null;
+  from_station: string | null;
+  to_station: string | null;
+  created_at: string;
+}
+
+interface StaffHistoryEvent {
+  id: string;
+  type: string;
+  reason: string | null;
+  created_at: string;
+}
+
+interface PastShiftBreakRow {
+  shift_date: string;
+  chamber_name: string;
+  station: string | null;
+  new_station: string | null;
+  breaks: {
+    break_no: number;
+    starts_at: string;
+    minutes: number;
+    started_at: string | null;
+    returned_at: string | null;
+  }[];
+}
+
 const EXTERNAL_AREAS = ["Inbound / Decant", "Bagging", "Despatch"];
 
 const STATUS_BADGE: Record<LiveStatus, string> = {
@@ -154,6 +186,14 @@ export function LiveBoardClient({
   const [customOutArea, setCustomOutArea] = useState("");
   const [chamberMoves, setChamberMoves] = useState<ChamberMoveRow[]>([]);
   const [showMovesModal, setShowMovesModal] = useState(false);
+  const [stationChanges, setStationChanges] = useState<StationChangeRow[]>([]);
+  const [showStationHistoryModal, setShowStationHistoryModal] = useState(false);
+
+  // Per-staff shift history modal (tonight's breaks, station changes, and past shifts)
+  const [historyMember, setHistoryMember] = useState<ExtendedShiftMember | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyEvents, setHistoryEvents] = useState<StaffHistoryEvent[]>([]);
+  const [historyPastShifts, setHistoryPastShifts] = useState<PastShiftBreakRow[]>([]);
 
   // Add staff coming from another area (e.g. Inbound / Decant -> Pick)
   const [showIncomingAreaModal, setShowIncomingAreaModal] = useState(false);
@@ -345,8 +385,55 @@ export function LiveBoardClient({
           });
         }
         setChamberMoves(parsedMoves);
+
+        const { data: stationEvents } = await supabase
+          .from("events")
+          .select("id, shift_member_id, type, old, new, created_at")
+          .in("shift_member_id", allIds)
+          .in("type", ["station_changed", "member_updated"])
+          .order("created_at", { ascending: false });
+
+        const parsedStations: StationChangeRow[] = [];
+        for (const ev of (stationEvents ?? []) as {
+          id: string;
+          shift_member_id: string | null;
+          type: string;
+          old: { station?: string | null; new_station?: string | null } | null;
+          new: { station?: string | null; new_station?: string | null } | null;
+          created_at: string;
+        }[]) {
+          if (!ev.shift_member_id) continue;
+          const emp = empByMemberId.get(ev.shift_member_id);
+          if (ev.type === "station_changed") {
+            parsedStations.push({
+              id: ev.id,
+              shift_member_id: ev.shift_member_id,
+              username: emp?.username ?? "Unknown",
+              display_name: emp?.display_name ?? null,
+              from_station: ev.old?.station ?? null,
+              to_station: ev.new?.station ?? null,
+              created_at: ev.created_at,
+            });
+          } else if (ev.type === "member_updated") {
+            const oldSt = ev.old?.new_station ?? ev.old?.station ?? null;
+            const newSt = ev.new?.new_station ?? ev.new?.station ?? null;
+            if ((oldSt ?? "") !== (newSt ?? "")) {
+              parsedStations.push({
+                id: ev.id,
+                shift_member_id: ev.shift_member_id,
+                username: emp?.username ?? "Unknown",
+                display_name: emp?.display_name ?? null,
+                from_station: oldSt,
+                to_station: newSt,
+                created_at: ev.created_at,
+              });
+            }
+          }
+        }
+        setStationChanges(parsedStations);
       } else {
         setChamberMoves([]);
+        setStationChanges([]);
       }
     } catch {
       setErrorBanner("Could not load live board. Check your connection.");
@@ -1029,6 +1116,71 @@ export function LiveBoardClient({
     }
   }
 
+  async function openStaffHistory(member: ExtendedShiftMember) {
+    setHistoryMember(member);
+    setHistoryLoading(true);
+    setHistoryEvents([]);
+    setHistoryPastShifts([]);
+    try {
+      const [{ data: evRows }, { data: pastRows }] = await Promise.all([
+        supabase
+          .from("events")
+          .select("id, type, reason, created_at")
+          .eq("shift_member_id", member.id)
+          .order("created_at", { ascending: false })
+          .limit(30),
+        supabase
+          .from("shift_members")
+          .select(
+            "id, station, new_station, shift:shifts!inner(shift_date), chamber:chambers(name), assignments(break_no, minutes, started_at, returned_at, slot:break_slots(starts_at))"
+          )
+          .eq("employee_id", member.employee_id)
+          .neq("id", member.id)
+          .order("created_at", { ascending: false })
+          .limit(10),
+      ]);
+
+      setHistoryEvents((evRows ?? []) as StaffHistoryEvent[]);
+
+      const formattedPast: PastShiftBreakRow[] = [];
+      for (const row of (pastRows ?? []) as unknown as {
+        station: string | null;
+        new_station: string | null;
+        shift: { shift_date: string } | null;
+        chamber: { name: string } | null;
+        assignments: {
+          break_no: number;
+          minutes: number;
+          started_at: string | null;
+          returned_at: string | null;
+          slot: { starts_at: string } | null;
+        }[];
+      }[]) {
+        if (!row.shift) continue;
+        formattedPast.push({
+          shift_date: row.shift.shift_date,
+          chamber_name: row.chamber?.name ?? "Chamber",
+          station: row.station,
+          new_station: row.new_station,
+          breaks: (row.assignments ?? [])
+            .filter((a) => a.slot?.starts_at)
+            .map((a) => ({
+              break_no: a.break_no,
+              starts_at: a.slot!.starts_at,
+              minutes: a.minutes,
+              started_at: a.started_at,
+              returned_at: a.returned_at,
+            }))
+            .sort((a, b) => a.break_no - b.break_no),
+        });
+      }
+      formattedPast.sort((a, b) => b.shift_date.localeCompare(a.shift_date));
+      setHistoryPastShifts(formattedPast);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
   async function handleAddExternalArrival(e: React.FormEvent) {
     e.preventDefault();
     if (!shift) return;
@@ -1226,6 +1378,14 @@ export function LiveBoardClient({
           >
             <ArrowRightLeft className="h-3.5 w-3.5" />
             <span>Moves ({chamberMoves.filter((m) => !m.undone).length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowStationHistoryModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <History className="h-3.5 w-3.5" />
+            <span>Station log ({stationChanges.length})</span>
           </button>
         </div>
       </div>
@@ -1510,9 +1670,15 @@ export function LiveBoardClient({
                           />
                         </td>
                         <td className="px-3 py-2.5">
-                          <div className="font-mono font-bold text-slate-900">
-                            {r.member.employee.username}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openStaffHistory(r.member)}
+                            title="View break & station history"
+                            className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 hover:text-indigo-700 hover:underline"
+                          >
+                            <span>{r.member.employee.username}</span>
+                            <History className="h-3 w-3 text-slate-400" />
+                          </button>
                           <div className="text-[11px] uppercase font-semibold text-slate-500">
                             {r.member.shift_type}
                             {r.infillPastEnd && (
@@ -1772,6 +1938,290 @@ export function LiveBoardClient({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Station Change History Tonight Modal */}
+      {showStationHistoryModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Station Changes Tonight ({stationChanges.length})
+                </h2>
+                <p className="text-xs text-slate-600">
+                  All recorded station updates for DD {shiftDate}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStationHistoryModal(false)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">
+              {stationChanges.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500">
+                  No station changes recorded for tonight yet.
+                </div>
+              ) : (
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 font-semibold uppercase text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2">Staff</th>
+                      <th className="px-3 py-2">From</th>
+                      <th className="px-3 py-2">To</th>
+                      <th className="px-3 py-2 text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {stationChanges.map((sc) => (
+                      <tr key={sc.id}>
+                        <td className="px-3 py-2">
+                          <span className="font-mono font-bold text-slate-900">
+                            {sc.username}
+                          </span>
+                          {sc.display_name && (
+                            <span className="ml-1.5 text-slate-600">{sc.display_name}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-slate-600">
+                          {sc.from_station ?? "—"}
+                        </td>
+                        <td className="px-3 py-2 font-mono font-semibold text-indigo-700">
+                          {sc.to_station ?? "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono">
+                          {formatLondonTime(sc.created_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Per-Staff Break & Station History Modal */}
+      {historyMember && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  <span className="font-mono">{historyMember.employee.username}</span>
+                  {historyMember.employee.display_name && (
+                    <span className="ml-2 text-sm font-normal text-slate-600">
+                      {historyMember.employee.display_name}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Break history &amp; station changes
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryMember(null)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
+              {/* Tonight's Station Changes */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Tonight&apos;s Stations (DD {shiftDate})
+                </h3>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-2">
+                  <div className="flex flex-wrap gap-4">
+                    <span>
+                      Starting: <strong className="font-mono">{historyMember.station ?? "—"}</strong>
+                    </span>
+                    <span>
+                      Current:{" "}
+                      <strong className="font-mono text-indigo-700">
+                        {historyMember.new_station ?? historyMember.station ?? "—"}
+                      </strong>
+                    </span>
+                  </div>
+                  {(() => {
+                    const memberStations = stationChanges.filter(
+                      (sc) => sc.shift_member_id === historyMember.id
+                    );
+                    if (memberStations.length === 0) {
+                      return <div className="text-slate-500">No station changes recorded tonight.</div>;
+                    }
+                    return (
+                      <ul className="space-y-1 border-t border-slate-200 pt-2">
+                        {memberStations.map((sc) => (
+                          <li key={sc.id} className="flex items-center justify-between">
+                            <span className="font-mono">
+                              {sc.from_station ?? "—"} →{" "}
+                              <strong className="text-indigo-700">{sc.to_station ?? "—"}</strong>
+                            </span>
+                            <span className="font-mono text-slate-500">
+                              {formatLondonTime(sc.created_at)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              {/* Tonight's Break History */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Tonight&apos;s Breaks
+                </h3>
+                {(() => {
+                  const list = assignmentsByMember.get(historyMember.id) ?? [];
+                  if (list.length === 0) {
+                    return (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
+                        No breaks assigned yet tonight.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {list.map((b) => {
+                        const actualMins =
+                          b.startedAt && b.returnedAt
+                            ? Math.round(
+                                (new Date(b.returnedAt).getTime() - new Date(b.startedAt).getTime()) /
+                                  60_000
+                              )
+                            : null;
+                        return (
+                          <div
+                            key={b.id}
+                            className="rounded-xl border border-slate-200 bg-white p-3 text-xs space-y-1"
+                          >
+                            <div className="flex items-center justify-between font-bold">
+                              <span>
+                                Break {b.breakNo} · {formatLondonTime(b.startsAt)}
+                              </span>
+                              <span className="text-slate-500">{b.minutes}m</span>
+                            </div>
+                            <div className="text-slate-600 font-mono">
+                              Out: {b.startedAt ? formatLondonTime(b.startedAt) : "—"} · Back:{" "}
+                              {b.returnedAt ? formatLondonTime(b.returnedAt) : "—"}
+                              {actualMins !== null && (
+                                <span className="ml-1 font-semibold text-slate-900">
+                                  ({actualMins}m)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+                {historyLoading ? (
+                  <div className="text-xs text-slate-500">Loading activity log…</div>
+                ) : historyEvents.length > 0 ? (
+                  <div className="rounded-xl border border-slate-200 overflow-hidden">
+                    <table className="min-w-full divide-y divide-slate-200 text-left text-[11px]">
+                      <thead className="bg-slate-50 font-semibold uppercase text-slate-600">
+                        <tr>
+                          <th className="px-3 py-1.5">Event</th>
+                          <th className="px-3 py-1.5">Details</th>
+                          <th className="px-3 py-1.5 text-right">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {historyEvents.map((ev) => (
+                          <tr key={ev.id}>
+                            <td className="px-3 py-1.5 font-mono font-semibold text-slate-800">
+                              {ev.type}
+                            </td>
+                            <td className="px-3 py-1.5 text-slate-600">{ev.reason ?? "—"}</td>
+                            <td className="px-3 py-1.5 text-right font-mono text-slate-500">
+                              {formatLondonTime(ev.created_at)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Recent Past Shifts Break History */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Recent Past Shifts ({historyPastShifts.length})
+                </h3>
+                {historyLoading ? (
+                  <div className="text-xs text-slate-500">Loading past shifts…</div>
+                ) : historyPastShifts.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
+                    No previous shift records found.
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 overflow-hidden">
+                    <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                      <thead className="bg-slate-50 font-semibold uppercase text-slate-600">
+                        <tr>
+                          <th className="px-3 py-2">DD Date</th>
+                          <th className="px-3 py-2">Chamber / Station</th>
+                          <th className="px-3 py-2">Breaks</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {historyPastShifts.map((ps, idx) => (
+                          <tr key={`${ps.shift_date}-${idx}`}>
+                            <td className="px-3 py-2 font-mono font-semibold text-slate-900">
+                              {ps.shift_date}
+                            </td>
+                            <td className="px-3 py-2">
+                              <span>{ps.chamber_name}</span>
+                              {(ps.new_station ?? ps.station) && (
+                                <span className="ml-1.5 font-mono text-slate-600">
+                                  ({ps.new_station ?? ps.station})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                              {ps.breaks.length === 0
+                                ? "—"
+                                : ps.breaks
+                                    .map(
+                                      (b) =>
+                                        `B${b.break_no} ${formatLondonTime(b.starts_at)}${
+                                          b.started_at
+                                            ? ` (${formatLondonTime(b.started_at)}–${
+                                                b.returned_at
+                                                  ? formatLondonTime(b.returned_at)
+                                                  : "…"
+                                              })`
+                                            : ""
+                                        }`
+                                    )
+                                    .join(" · ")}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

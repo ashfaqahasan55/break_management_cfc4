@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Droplets, RefreshCw, ShieldCheck, Volume2, VolumeX } from "lucide-react";
+import { Bell, Check, Copy, Droplets, RefreshCw, ShieldCheck, Volume2, VolumeX } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { formatLondonTime } from "@/lib/london-time";
 import { getChamberTheme } from "@/lib/chamber-theme";
@@ -13,6 +13,13 @@ interface OpenVisitRow {
   shift_member_id: string;
   out_at: string;
   back_at: string | null;
+}
+
+interface LiveNotification {
+  id: string;
+  username: string;
+  action: "out" | "back";
+  at: string;
 }
 
 export function ToiletClient({
@@ -31,8 +38,21 @@ export function ToiletClient({
   const [scanValue, setScanValue] = useState("");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [banner, setBanner] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
+  const [notifications, setNotifications] = useState<LiveNotification[]>([]);
+  const [copied, setCopied] = useState(false);
   const [loading, setLoading] = useState(true);
   const scanRef = useRef<HTMLInputElement | null>(null);
+  const membersRef = useRef<ShiftMemberWithEmployee[]>([]);
+  const soundEnabledRef = useRef(true);
+  const localActionRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    membersRef.current = members;
+  }, [members]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
 
   const loadData = useCallback(async () => {
     if (!selectedChamberId) {
@@ -86,7 +106,49 @@ export function ToiletClient({
     if (!shift?.id) return;
     const ch = supabase
       .channel(`toilet-${shift.id}-${selectedChamberId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "toilet_visits" }, () => loadData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "toilet_visits" }, (payload) => {
+        const eventType = payload.eventType;
+        const row = (payload.new ?? null) as Partial<OpenVisitRow> | null;
+        if (row?.shift_member_id) {
+          const member = membersRef.current.find((m) => m.id === row.shift_member_id);
+          if (member) {
+            const action: "out" | "back" | null =
+              eventType === "INSERT" && !row.back_at
+                ? "out"
+                : eventType === "UPDATE" && row.back_at
+                ? "back"
+                : null;
+
+            if (action) {
+              const key = `${member.employee.username.toUpperCase()}:${action}`;
+              const lastLocal = localActionRef.current.get(key) ?? 0;
+              const isLocalEcho = Date.now() - lastLocal < 4000;
+
+              if (!isLocalEcho) {
+                const timestamp = action === "out" ? row.out_at : row.back_at;
+                const timeStr = timestamp ? formatLondonTime(timestamp) : formatLondonTime(new Date().toISOString());
+                const message =
+                  action === "out"
+                    ? `${member.employee.username} went to toilet (${timeStr}).`
+                    : `${member.employee.username} is back from toilet (${timeStr}).`;
+
+                setBanner({ kind: "ok", text: message });
+                setNotifications((prev) => [
+                  {
+                    id: `${row.id ?? member.id}-${action}-${Date.now()}`,
+                    username: member.employee.username,
+                    action,
+                    at: timestamp ?? new Date().toISOString(),
+                  },
+                  ...prev,
+                ].slice(0, 10));
+                playScanTone("success", soundEnabledRef.current);
+              }
+            }
+          }
+        }
+        loadData();
+      })
       .subscribe();
     return () => {
       supabase.removeChannel(ch);
@@ -123,9 +185,11 @@ export function ToiletClient({
     } else {
       const res = data as { status: string; message?: string };
       if (res.status === "out") {
+        localActionRef.current.set(`${cleaned}:out`, Date.now());
         setBanner({ kind: "ok", text: `${cleaned} marked OUT.` });
         playScanTone("success", soundEnabled);
       } else if (res.status === "back") {
+        localActionRef.current.set(`${cleaned}:back`, Date.now());
         setBanner({ kind: "ok", text: `${cleaned} marked BACK.` });
         playScanTone("success", soundEnabled);
       } else if (res.status === "duplicate") {
@@ -140,6 +204,57 @@ export function ToiletClient({
 
     setScanValue("");
     requestAnimationFrame(() => scanRef.current?.focus());
+  }
+
+  const currentlyOutMembers = useMemo(
+    () => members.filter((m) => openVisitByMember.has(m.id)),
+    [members, openVisitByMember]
+  );
+
+  async function handleCopyCurrentlyOut() {
+    if (currentlyOutMembers.length === 0) return;
+
+    const lines = [
+      ["Username", "Station", "Out At"].join("\t"),
+      ...currentlyOutMembers.map((m) => {
+        const v = openVisitByMember.get(m.id);
+        const station = m.new_station ?? m.station ?? "";
+        const outAt = v ? formatLondonTime(v.out_at) : "";
+        return [m.employee.username, station, outAt].join("\t");
+      }),
+    ];
+    const tsv = lines.join("\n");
+
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(tsv);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = tsv;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      setCopied(true);
+      setBanner({
+        kind: "ok",
+        text: `Copied ${currentlyOutMembers.length} ${currentlyOutMembers.length === 1 ? "person" : "people"} currently on toilet break for Excel.`,
+      });
+      setTimeout(() => setCopied(false), 2000);
+    } else {
+      setBanner({ kind: "err", text: "Could not copy to clipboard." });
+    }
   }
 
   const activeChamber = initialChambers.find((c) => c.id === selectedChamberId);
@@ -257,19 +372,72 @@ export function ToiletClient({
         </div>
       )}
 
+      {/* Live self-service notifications (in-memory only) */}
+      {notifications.length > 0 && (
+        <section className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-sky-900">
+              <Bell className="h-3.5 w-3.5 text-sky-700" />
+              <span>Recent Live Updates ({notifications.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotifications([])}
+              className="rounded-lg border border-sky-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-100"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {notifications.map((n) => (
+              <span
+                key={n.id}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
+                  n.action === "out"
+                    ? "border-sky-300 bg-white text-sky-900"
+                    : "border-emerald-300 bg-emerald-50 text-emerald-900"
+                }`}
+              >
+                <span className="font-mono font-bold">{n.username}</span>
+                <span>{n.action === "out" ? "OUT" : "BACK"}</span>
+                <span className="font-normal opacity-75">{formatLondonTime(n.at)}</span>
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Currently out (NO duration / NO overtime alerts) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
-        <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-          <Droplets className="h-4 w-4 text-sky-600" />
-          <span>Currently out ({openVisits.length})</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Droplets className="h-4 w-4 text-sky-600" />
+            <span>Currently out ({currentlyOutMembers.length})</span>
+          </div>
+          <button
+            type="button"
+            disabled={currentlyOutMembers.length === 0}
+            onClick={handleCopyCurrentlyOut}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                <span className="text-emerald-700">Copied!</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy for Excel</span>
+              </>
+            )}
+          </button>
         </div>
-        {openVisits.length === 0 ? (
+        {currentlyOutMembers.length === 0 ? (
           <p className="text-sm text-slate-500">Nobody is currently marked out.</p>
         ) : (
           <div className="flex flex-wrap gap-2">
-            {members
-              .filter((m) => openVisitByMember.has(m.id))
-              .map((m) => {
+            {currentlyOutMembers.map((m) => {
                 const v = openVisitByMember.get(m.id)!;
                 return (
                   <button
