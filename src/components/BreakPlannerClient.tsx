@@ -199,6 +199,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState("");
   const [groupEmpIds, setGroupEmpIds] = useState<string[]>([]);
+  const [groupStaffSearch, setGroupStaffSearch] = useState("");
 
   const clockChange = useMemo(() => detectClockChangeNight(shiftDate), [shiftDate]);
   const shiftStartDate = useMemo(() => getShiftStartDate(shiftDate), [shiftDate]);
@@ -1562,6 +1563,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     setEditingGroupId(null);
     setGroupName("");
     setGroupEmpIds([]);
+    setGroupStaffSearch("");
     await loadPlannerData(shiftDate, selectedChamberId);
   }
 
@@ -2728,23 +2730,66 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 placeholder="Group name (e.g. Crew A)"
                 className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-sm"
               />
+              <input
+                type="search"
+                aria-label="Search staff for friend group"
+                value={groupStaffSearch}
+                onChange={(e) => setGroupStaffSearch(e.target.value)}
+                placeholder="Search staff by username…"
+                className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              />
+              {groupEmpIds.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {groupEmpIds.map((id) => (
+                    <span
+                      key={id}
+                      className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-800"
+                    >
+                      {employeeNameMap.get(id) ?? "Unknown"}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${employeeNameMap.get(id) ?? "staff member"}`}
+                        onClick={() =>
+                          setGroupEmpIds((prev) => prev.filter((item) => item !== id))
+                        }
+                        className="text-slate-500 hover:text-slate-900"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 p-2 space-y-1">
-                {allEmployees.map((e) => (
-                  <label key={e.id} className="flex items-center gap-2 text-xs font-mono">
-                    <input
-                      type="checkbox"
-                      checked={groupEmpIds.includes(e.id)}
-                      onChange={(ev) =>
-                        setGroupEmpIds((prev) =>
-                          ev.target.checked
-                            ? [...prev, e.id]
-                            : prev.filter((id) => id !== e.id)
-                        )
-                      }
-                    />
-                    <span>{e.username}</span>
-                  </label>
-                ))}
+                {(() => {
+                  const q = groupStaffSearch.trim().toLowerCase();
+                  const filteredEmployees = q
+                    ? allEmployees.filter((e) => e.username.toLowerCase().includes(q))
+                    : allEmployees;
+                  if (filteredEmployees.length === 0) {
+                    return (
+                      <p className="py-2 text-center text-xs text-slate-400">
+                        No staff match &ldquo;{groupStaffSearch.trim()}&rdquo;
+                      </p>
+                    );
+                  }
+                  return filteredEmployees.map((e) => (
+                    <label key={e.id} className="flex items-center gap-2 text-xs font-mono">
+                      <input
+                        type="checkbox"
+                        checked={groupEmpIds.includes(e.id)}
+                        onChange={(ev) =>
+                          setGroupEmpIds((prev) =>
+                            ev.target.checked
+                              ? [...prev, e.id]
+                              : prev.filter((id) => id !== e.id)
+                          )
+                        }
+                      />
+                      <span>{e.username}</span>
+                    </label>
+                  ));
+                })()}
               </div>
               <div className="flex gap-2">
                 <button type="submit" className="flex-1 min-h-[40px] rounded-lg bg-slate-900 text-sm font-semibold text-white">
@@ -2757,6 +2802,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                       setEditingGroupId(null);
                       setGroupName("");
                       setGroupEmpIds([]);
+                      setGroupStaffSearch("");
                     }}
                     className="min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700"
                   >
