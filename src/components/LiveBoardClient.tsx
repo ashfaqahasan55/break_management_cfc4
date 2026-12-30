@@ -263,24 +263,59 @@ export function LiveBoardClient({
     return () => clearInterval(id);
   }, []);
 
-  const loadData = useCallback(async () => {
+  const shiftRef = useRef<Shift | null>(null);
+  const shiftDateRef = useRef(shiftDate);
+  const loadInFlightRef = useRef(false);
+  const pendingSilentRef = useRef(false);
+  const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    shiftDateRef.current = shiftDate;
+  }, [shiftDate]);
+
+  useEffect(() => {
+    shiftRef.current = shift;
+  }, [shift]);
+
+  const loadData = useCallback(async (options?: { silent?: boolean; forceShiftRpc?: boolean }) => {
     if (!selectedChamberId) {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setErrorBanner(null);
+
+    const isInitialForDate =
+      !shiftRef.current || shiftRef.current.shift_date !== shiftDate;
+    const silent = options?.silent ?? !isInitialForDate;
+    if (loadInFlightRef.current) {
+      pendingSilentRef.current = true;
+      return;
+    }
+    loadInFlightRef.current = true;
+
+    if (!silent) {
+      setLoading(true);
+      setErrorBanner(null);
+    }
 
     try {
-      const { data: ensured, error: shiftErr } = await supabase.rpc("ensure_shift", {
-        p_shift_date: shiftDate,
-      });
-      if (shiftErr || !ensured) {
-        setErrorBanner(shiftErr?.message ?? "Could not load shift.");
-        return;
+      let loadedShift = shiftRef.current;
+      const needsShiftRpc =
+        options?.forceShiftRpc || !loadedShift || loadedShift.shift_date !== shiftDate;
+
+      if (needsShiftRpc) {
+        const { data: ensured, error: shiftErr } = await supabase.rpc("ensure_shift", {
+          p_shift_date: shiftDate,
+        });
+        if (shiftErr || !ensured) {
+          setErrorBanner(shiftErr?.message ?? "Could not load shift.");
+          return;
+        }
+        loadedShift = ensured as Shift;
+        shiftRef.current = loadedShift;
+        setShift(loadedShift);
       }
-      const loadedShift = ensured as Shift;
-      setShift(loadedShift);
+
+      if (!loadedShift) return;
 
       const [
         { data: memberRows, error: mErr },
@@ -346,11 +381,21 @@ export function LiveBoardClient({
         setOpenToiletIds(new Set());
       }
 
-      // Load all chamber moves for tonight's shift across all chambers
+      // Unblock main board UI immediately before fetching secondary audit logs
+      if (!silent) {
+        setLoading(false);
+      }
+
+      // Load recent chamber moves and station changes in parallel with caps
+      const shiftIdForLogs = loadedShift.id;
       const { data: allShiftMembers } = await supabase
         .from("shift_members")
         .select("id, employee:employees(username, display_name)")
-        .eq("shift_id", loadedShift.id);
+        .eq("shift_id", shiftIdForLogs);
+
+      if (shiftDateRef.current !== shiftDate || shiftRef.current?.id !== shiftIdForLogs) {
+        return;
+      }
 
       const allIds = (allShiftMembers ?? []).map((m: { id: string }) => m.id);
       if (allIds.length > 0) {
@@ -362,19 +407,29 @@ export function LiveBoardClient({
           if (m.employee) empByMemberId.set(m.id, m.employee);
         }
 
-        const { data: moveEvents } = await supabase
-          .from("events")
-          .select("id, shift_member_id, type, old, new, created_at")
-          .in("shift_member_id", allIds)
-          .in("type", [
-            "chamber_transfer",
-            "undo_chamber_transfer",
-            "area_transfer_out",
-            "undo_area_transfer_out",
-            "area_transfer_return",
-            "area_transfer_in",
-          ])
-          .order("created_at", { ascending: false });
+        const [{ data: moveEvents }, { data: stationEvents }] = await Promise.all([
+          supabase
+            .from("events")
+            .select("id, shift_member_id, type, old, new, created_at")
+            .in("shift_member_id", allIds)
+            .in("type", [
+              "chamber_transfer",
+              "undo_chamber_transfer",
+              "area_transfer_out",
+              "undo_area_transfer_out",
+              "area_transfer_return",
+              "area_transfer_in",
+            ])
+            .order("created_at", { ascending: false })
+            .limit(250),
+          supabase
+            .from("events")
+            .select("id, shift_member_id, type, old, new, created_at")
+            .in("shift_member_id", allIds)
+            .in("type", ["station_changed", "member_updated"])
+            .order("created_at", { ascending: false })
+            .limit(250),
+        ]);
 
         const undoneByMember = new Map<string, number>();
         const parsedMoves: ChamberMoveRow[] = [];
@@ -414,13 +469,6 @@ export function LiveBoardClient({
           });
         }
         setChamberMoves(parsedMoves);
-
-        const { data: stationEvents } = await supabase
-          .from("events")
-          .select("id, shift_member_id, type, old, new, created_at")
-          .in("shift_member_id", allIds)
-          .in("type", ["station_changed", "member_updated"])
-          .order("created_at", { ascending: false });
 
         const parsedStations: StationChangeRow[] = [];
         for (const ev of (stationEvents ?? []) as {
@@ -465,9 +513,18 @@ export function LiveBoardClient({
         setStationChanges([]);
       }
     } catch {
-      setErrorBanner("Could not load live board. Check your connection.");
+      if (!silent) {
+        setErrorBanner("Could not load live board. Check your connection.");
+      }
     } finally {
-      setLoading(false);
+      loadInFlightRef.current = false;
+      if (!silent) {
+        setLoading(false);
+      }
+      if (pendingSilentRef.current) {
+        pendingSilentRef.current = false;
+        void loadData({ silent: true });
+      }
     }
   }, [supabase, shiftDate, selectedChamberId]);
 
@@ -477,14 +534,46 @@ export function LiveBoardClient({
 
   useEffect(() => {
     if (!shift?.id) return;
+    const scheduleRefresh = () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+      }
+      realtimeTimerRef.current = setTimeout(() => {
+        realtimeTimerRef.current = null;
+        void loadData({ silent: true });
+      }, 300);
+    };
+
     const ch = supabase
       .channel(`live-${shift.id}-${selectedChamberId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "shift_members" }, () => loadData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "assignments" }, () => loadData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "toilet_visits" }, () => loadData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "hourly_counts" }, () => loadData())
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "shift_members",
+          filter: `shift_id=eq.${shift.id}`,
+        },
+        scheduleRefresh
+      )
+      .on("postgres_changes", { event: "*", schema: "public", table: "assignments" }, scheduleRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "toilet_visits" }, scheduleRefresh)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "hourly_counts",
+          filter: `shift_id=eq.${shift.id}`,
+        },
+        scheduleRefresh
+      )
       .subscribe();
     return () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
       supabase.removeChannel(ch);
     };
   }, [supabase, shift?.id, selectedChamberId, loadData]);
@@ -1678,8 +1767,8 @@ export function LiveBoardClient({
           </button>
           <button
             type="button"
-            onClick={loadData}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            onClick={() => loadData({ silent: false, forceShiftRpc: true })}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-xs transition-colors hover:border-slate-300 hover:bg-slate-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>
@@ -1838,20 +1927,20 @@ export function LiveBoardClient({
       {tab === "live" ? (
         <>
           {/* Active status counts (always sum to total) */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {(["Picking", "Break due", "On break", "Due back", "Toilet", "Gone home"] as LiveStatus[]).map((st) => (
               <button
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter((prev) => (prev === st ? "all" : st))}
-                className={`rounded-xl border p-2.5 text-left transition ${
+                className={`rounded-xl border p-3 text-left transition-colors ${
                   statusFilter === st
-                    ? "border-slate-900 ring-2 ring-slate-900/15 bg-white"
-                    : "border-slate-200 bg-white hover:bg-slate-50"
+                    ? "border-slate-900 ring-2 ring-slate-900/15 bg-white shadow-xs"
+                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
                 }`}
               >
-                <div className="text-[11px] font-semibold text-slate-500">{st}</div>
-                <div className="mt-0.5 text-xl font-bold text-slate-900">{allTally[st]}</div>
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{st}</div>
+                <div className="mt-1 text-2xl font-bold leading-none tabular-nums text-slate-900">{allTally[st]}</div>
               </button>
             ))}
           </div>

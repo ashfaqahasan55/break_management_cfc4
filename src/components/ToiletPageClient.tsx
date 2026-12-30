@@ -101,16 +101,24 @@ export function ToiletPageClient({
 
   useEffect(() => {
     if (!shift?.id) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const channel = supabase
       .channel(`toilet-${shift.id}-${selectedChamberId}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "toilet_visits" },
-        () => loadData(shiftDate, selectedChamberId)
+        () => {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = null;
+            void loadData(shiftDate, selectedChamberId);
+          }, 250);
+        }
       )
       .subscribe();
 
     return () => {
+      if (timer) clearTimeout(timer);
       supabase.removeChannel(channel);
     };
   }, [supabase, shift?.id, selectedChamberId, shiftDate, loadData]);

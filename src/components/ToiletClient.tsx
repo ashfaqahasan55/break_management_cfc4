@@ -54,19 +54,47 @@ export function ToiletClient({
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
 
-  const loadData = useCallback(async () => {
+  const shiftRef = useRef<Shift | null>(null);
+  const loadInFlightRef = useRef(false);
+  const pendingSilentRef = useRef(false);
+  const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    shiftRef.current = shift;
+  }, [shift]);
+
+  const loadData = useCallback(async (options?: { silent?: boolean; forceShiftRpc?: boolean }) => {
     if (!selectedChamberId) {
       setLoading(false);
       return;
     }
-    setLoading(true);
+
+    if (loadInFlightRef.current) {
+      pendingSilentRef.current = true;
+      return;
+    }
+    loadInFlightRef.current = true;
+
+    const isInitialForDate =
+      !shiftRef.current || shiftRef.current.shift_date !== shiftDate;
+    const silent = options?.silent ?? !isInitialForDate;
+
+    if (!silent) {
+      setLoading(true);
+    }
     try {
-      const { data: ensured } = await supabase.rpc("ensure_shift", {
-        p_shift_date: shiftDate,
-      });
-      if (!ensured) return;
-      const loadedShift = ensured as Shift;
-      setShift(loadedShift);
+      let loadedShift = shiftRef.current;
+      if (options?.forceShiftRpc || !loadedShift || loadedShift.shift_date !== shiftDate) {
+        const { data: ensured } = await supabase.rpc("ensure_shift", {
+          p_shift_date: shiftDate,
+        });
+        if (!ensured) return;
+        loadedShift = ensured as Shift;
+        shiftRef.current = loadedShift;
+        setShift(loadedShift);
+      }
+
+      if (!loadedShift) return;
 
       const { data: memberRows } = await supabase
         .from("shift_members")
@@ -93,12 +121,19 @@ export function ToiletClient({
         setOpenVisits([]);
       }
     } finally {
-      setLoading(false);
+      loadInFlightRef.current = false;
+      if (!silent) {
+        setLoading(false);
+      }
+      if (pendingSilentRef.current) {
+        pendingSilentRef.current = false;
+        void loadData({ silent: true });
+      }
     }
   }, [supabase, shiftDate, selectedChamberId]);
 
   useEffect(() => {
-    loadData();
+    loadData({ silent: false });
     scanRef.current?.focus();
   }, [loadData]);
 
@@ -147,10 +182,20 @@ export function ToiletClient({
             }
           }
         }
-        loadData();
+        if (realtimeTimerRef.current) {
+          clearTimeout(realtimeTimerRef.current);
+        }
+        realtimeTimerRef.current = setTimeout(() => {
+          realtimeTimerRef.current = null;
+          void loadData({ silent: true });
+        }, 250);
       })
       .subscribe();
     return () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
       supabase.removeChannel(ch);
     };
   }, [supabase, shift?.id, selectedChamberId, loadData]);
@@ -287,7 +332,7 @@ export function ToiletClient({
           </button>
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => loadData({ silent: false, forceShiftRpc: true })}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />

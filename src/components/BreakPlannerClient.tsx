@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -290,35 +290,74 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     [initialChambers, selectedChamberId]
   );
 
+  const shiftRef = useRef<Shift | null>(null);
+  const ensuredSlotsKeyRef = useRef<string | null>(null);
+  const loadInFlightRef = useRef(false);
+  const pendingReloadRef = useRef<{ dateISO: string; chamberId: string } | null>(null);
+  const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    shiftRef.current = shift;
+  }, [shift]);
+
   const loadPlannerData = useCallback(
-    async (dateISO: string, chamberId: string) => {
+    async (
+      dateISO: string,
+      chamberId: string,
+      options?: { silent?: boolean; forceRpc?: boolean }
+    ) => {
       if (!chamberId) {
         setLoading(false);
         return;
       }
-      setLoading(true);
-      setErrorBanner(null);
+
+      if (loadInFlightRef.current) {
+        pendingReloadRef.current = { dateISO, chamberId };
+        return;
+      }
+      loadInFlightRef.current = true;
+
+      const isInitialForDate =
+        !shiftRef.current || shiftRef.current.shift_date !== dateISO;
+      const silent = options?.silent ?? !isInitialForDate;
+
+      if (!silent) {
+        setLoading(true);
+        setErrorBanner(null);
+      }
 
       try {
-        const { data: ensuredShift, error: shiftErr } = await supabase.rpc("ensure_shift", {
-          p_shift_date: dateISO,
-          p_request_id: makeRequestId("planner_shift"),
-        });
-        if (shiftErr) {
-          setErrorBanner(shiftErr.message);
-          return;
+        let loadedShift = shiftRef.current;
+        if (options?.forceRpc || !loadedShift || loadedShift.shift_date !== dateISO) {
+          const { data: ensuredShift, error: shiftErr } = await supabase.rpc("ensure_shift", {
+            p_shift_date: dateISO,
+            p_request_id: makeRequestId("planner_shift"),
+          });
+          if (shiftErr) {
+            setErrorBanner(shiftErr.message);
+            return;
+          }
+          loadedShift = ensuredShift as Shift;
+          shiftRef.current = loadedShift;
+          setShift(loadedShift);
         }
-        const loadedShift = ensuredShift as Shift;
-        setShift(loadedShift);
 
-        const { data: slotRows, error: slotErr } = await supabase.rpc("ensure_break_slots", {
-          p_shift_id: loadedShift.id,
-          p_chamber_id: chamberId,
-          p_request_id: makeRequestId("planner_slots"),
-        });
-        if (slotErr) {
-          setErrorBanner(slotErr.message);
-          return;
+        if (!loadedShift) return;
+
+        const slotsCacheKey = `${loadedShift.id}:${chamberId}`;
+        let loadedSlots: BreakSlotRow[] | null = null;
+        if (options?.forceRpc || ensuredSlotsKeyRef.current !== slotsCacheKey) {
+          const { data: slotRows, error: slotErr } = await supabase.rpc("ensure_break_slots", {
+            p_shift_id: loadedShift.id,
+            p_chamber_id: chamberId,
+            p_request_id: makeRequestId("planner_slots"),
+          });
+          if (slotErr) {
+            setErrorBanner(slotErr.message);
+            return;
+          }
+          loadedSlots = (slotRows ?? []) as BreakSlotRow[];
+          ensuredSlotsKeyRef.current = slotsCacheKey;
         }
 
         const [
@@ -328,6 +367,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           { data: reqRows },
           { data: groupRows },
           { data: autoAllocSetting },
+          slotQueryRes,
         ] = await Promise.all([
           supabase
             .from("shift_members")
@@ -349,6 +389,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
             .is("chamber_id", null)
             .eq("key", "auto_allocation_enabled")
             .maybeSingle(),
+          loadedSlots
+            ? Promise.resolve({ data: loadedSlots })
+            : supabase
+                .from("break_slots")
+                .select("*")
+                .eq("shift_id", loadedShift.id)
+                .eq("chamber_id", chamberId)
+                .order("break_no", { ascending: true })
+                .order("position", { ascending: true }),
         ]);
 
         if (mErr) {
@@ -359,7 +408,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         const loadedMembers = (memberRows ?? []) as ShiftMemberWithEmployee[];
         setMembers(loadedMembers);
         setAllEmployees((empRows ?? []) as { id: string; username: string }[]);
-        setSlots((slotRows ?? []) as BreakSlotRow[]);
+        setSlots((slotQueryRes.data ?? []) as BreakSlotRow[]);
         setPreferences((prefRows ?? []) as PreferenceRow[]);
         setRequirements((reqRows ?? []) as RequirementRow[]);
         setFriendGroups((groupRows ?? []) as FriendGroupRow[]);
@@ -386,9 +435,19 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           setAssignments([]);
         }
       } catch {
-        setErrorBanner("Could not load planner data. Check your connection.");
+        if (!silent) {
+          setErrorBanner("Could not load planner data. Check your connection.");
+        }
       } finally {
-        setLoading(false);
+        loadInFlightRef.current = false;
+        if (!silent) {
+          setLoading(false);
+        }
+        const pending = pendingReloadRef.current;
+        if (pending) {
+          pendingReloadRef.current = null;
+          void loadPlannerData(pending.dateISO, pending.chamberId, { silent: true });
+        }
       }
     },
     [supabase]
@@ -397,27 +456,46 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   useEffect(() => {
     setPreviewPlan(null);
     setSelectedSwapIds([]);
-    loadPlannerData(shiftDate, selectedChamberId);
+    loadPlannerData(shiftDate, selectedChamberId, { silent: false });
   }, [shiftDate, selectedChamberId, loadPlannerData]);
 
-  // Realtime sync on assignments & break_slots
+  // Debounced realtime sync on assignments & break_slots
   useEffect(() => {
     if (!shift?.id || !selectedChamberId) return;
+    const scheduleRefresh = () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+      }
+      realtimeTimerRef.current = setTimeout(() => {
+        realtimeTimerRef.current = null;
+        void loadPlannerData(shiftDate, selectedChamberId, { silent: true });
+      }, 300);
+    };
+
     const channel = supabase
       .channel(`planner-${shift.id}-${selectedChamberId}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "assignments" },
-        () => loadPlannerData(shiftDate, selectedChamberId)
+        scheduleRefresh
       )
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "break_slots" },
-        () => loadPlannerData(shiftDate, selectedChamberId)
+        {
+          event: "*",
+          schema: "public",
+          table: "break_slots",
+          filter: `shift_id=eq.${shift.id}`,
+        },
+        scheduleRefresh
       )
       .subscribe();
 
     return () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
       supabase.removeChannel(channel);
     };
   }, [supabase, shift?.id, selectedChamberId, shiftDate, loadPlannerData]);
@@ -1739,8 +1817,8 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           </label>
           <button
             type="button"
-            onClick={() => loadPlannerData(shiftDate, selectedChamberId)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            onClick={() => loadPlannerData(shiftDate, selectedChamberId, { silent: false, forceRpc: true })}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-xs transition-colors hover:border-slate-300 hover:bg-slate-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>

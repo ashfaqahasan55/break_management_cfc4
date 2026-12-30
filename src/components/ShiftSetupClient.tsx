@@ -128,29 +128,60 @@ export function ShiftSetupClient({
     }
   }, [defaultShiftType]);
 
+  const shiftRef = useRef<Shift | null>(null);
+  const loadInFlightRef = useRef(false);
+  const pendingReloadRef = useRef<{ dateISO: string; chamberId: string } | null>(null);
+  const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    shiftRef.current = shift;
+  }, [shift]);
+
   const loadShiftAndMembers = useCallback(
-    async (dateISO: string, chamberId: string) => {
+    async (
+      dateISO: string,
+      chamberId: string,
+      options?: { silent?: boolean; forceShiftRpc?: boolean }
+    ) => {
       if (!chamberId) {
         setLoading(false);
         return;
       }
-      setLoading(true);
-      setErrorBanner(null);
+
+      if (loadInFlightRef.current) {
+        pendingReloadRef.current = { dateISO, chamberId };
+        return;
+      }
+      loadInFlightRef.current = true;
+
+      const isInitialForDate =
+        !shiftRef.current || shiftRef.current.shift_date !== dateISO;
+      const silent = options?.silent ?? !isInitialForDate;
+
+      if (!silent) {
+        setLoading(true);
+        setErrorBanner(null);
+      }
 
       try {
-        const { data: ensuredShift, error: shiftErr } = await supabase.rpc("ensure_shift", {
-          p_shift_date: dateISO,
-          p_request_id: makeRequestId("ensure_shift"),
-        });
+        let loadedShift = shiftRef.current;
+        if (options?.forceShiftRpc || !loadedShift || loadedShift.shift_date !== dateISO) {
+          const { data: ensuredShift, error: shiftErr } = await supabase.rpc("ensure_shift", {
+            p_shift_date: dateISO,
+            p_request_id: makeRequestId("ensure_shift"),
+          });
 
-        if (shiftErr) {
-          setErrorBanner(shiftErr.message);
-          setLoading(false);
-          return;
+          if (shiftErr) {
+            setErrorBanner(shiftErr.message);
+            return;
+          }
+
+          loadedShift = ensuredShift as Shift;
+          shiftRef.current = loadedShift;
+          setShift(loadedShift);
         }
 
-        const loadedShift = ensuredShift as Shift;
-        setShift(loadedShift);
+        if (!loadedShift) return;
 
         const [{ data: memberRows, error: membersErr }, { data: empRows, error: empErr }] =
           await Promise.all([
@@ -175,16 +206,26 @@ export function ShiftSetupClient({
         setMembers((memberRows ?? []) as ShiftMemberWithEmployee[]);
         setEmployees((empRows ?? []) as Employee[]);
       } catch {
-        setErrorBanner("Could not load shift data. Check your network connection.");
+        if (!silent) {
+          setErrorBanner("Could not load shift data. Check your network connection.");
+        }
       } finally {
-        setLoading(false);
+        loadInFlightRef.current = false;
+        if (!silent) {
+          setLoading(false);
+        }
+        const pending = pendingReloadRef.current;
+        if (pending) {
+          pendingReloadRef.current = null;
+          void loadShiftAndMembers(pending.dateISO, pending.chamberId, { silent: true });
+        }
       }
     },
     [supabase]
   );
 
   useEffect(() => {
-    loadShiftAndMembers(shiftDate, selectedChamberId);
+    loadShiftAndMembers(shiftDate, selectedChamberId, { silent: false });
   }, [shiftDate, selectedChamberId, loadShiftAndMembers]);
 
   // Keep scan input focused when in Scan mode
@@ -194,7 +235,7 @@ export function ShiftSetupClient({
     }
   }, [entryMode, selectedChamberId, shiftDate]);
 
-  // Realtime updates across devices
+  // Debounced realtime updates across devices
   useEffect(() => {
     if (!shift?.id || !selectedChamberId) return;
 
@@ -209,12 +250,22 @@ export function ShiftSetupClient({
           filter: `shift_id=eq.${shift.id}`,
         },
         () => {
-          loadShiftAndMembers(shiftDate, selectedChamberId);
+          if (realtimeTimerRef.current) {
+            clearTimeout(realtimeTimerRef.current);
+          }
+          realtimeTimerRef.current = setTimeout(() => {
+            realtimeTimerRef.current = null;
+            void loadShiftAndMembers(shiftDate, selectedChamberId, { silent: true });
+          }, 300);
         }
       )
       .subscribe();
 
     return () => {
+      if (realtimeTimerRef.current) {
+        clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
       supabase.removeChannel(channel);
     };
   }, [supabase, shift?.id, selectedChamberId, shiftDate, loadShiftAndMembers]);
