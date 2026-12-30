@@ -95,6 +95,86 @@ function makeRequestId(prefix: string): string {
 
 const POSITIONS: SlotPosition[] = [1, 2, 3, 4, 5];
 
+function SearchableStaffSelect({
+  employees,
+  selectedId,
+  onSelect,
+  searchQuery,
+  onSearchChange,
+  ariaLabel,
+  employeeNameMap,
+  placeholder = "Search staff by username…",
+}: {
+  employees: { id: string; username: string }[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+  searchQuery: string;
+  onSearchChange: (q: string) => void;
+  ariaLabel: string;
+  employeeNameMap: Map<string, string>;
+  placeholder?: string;
+}) {
+  const q = searchQuery.trim().toLowerCase();
+  const filteredEmployees = q
+    ? employees.filter((e) => e.username.toLowerCase().includes(q))
+    : employees;
+
+  return (
+    <div className="space-y-2">
+      <input
+        type="search"
+        aria-label={ariaLabel}
+        value={searchQuery}
+        onChange={(e) => onSearchChange(e.target.value)}
+        placeholder={placeholder}
+        className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+      />
+      {selectedId && (
+        <div className="flex flex-wrap gap-1.5">
+          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800">
+            {employeeNameMap.get(selectedId) ?? "Unknown"}
+            <button
+              type="button"
+              aria-label={`Clear ${employeeNameMap.get(selectedId) ?? "selected staff"}`}
+              onClick={() => onSelect("")}
+              className="text-slate-500 hover:text-slate-900"
+            >
+              ×
+            </button>
+          </span>
+        </div>
+      )}
+      <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 p-1.5 space-y-0.5">
+        {filteredEmployees.length === 0 ? (
+          <p className="py-2 text-center text-xs text-slate-400">
+            No staff match &ldquo;{searchQuery.trim()}&rdquo;
+          </p>
+        ) : (
+          filteredEmployees.map((e) => {
+            const isSelected = e.id === selectedId;
+            return (
+              <button
+                key={e.id}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => onSelect(e.id)}
+                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-mono text-xs transition-colors ${
+                  isSelected
+                    ? "bg-slate-900 font-semibold text-white"
+                    : "text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                <span>{e.username}</span>
+                {isSelected && <span className="text-[10px]">Selected</span>}
+              </button>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function BreakPlannerClient({
   initialChambers,
   initialShiftDate,
@@ -192,10 +272,12 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   // Rules form states
   const [prefEmpId, setPrefEmpId] = useState("");
   const [prefPos, setPrefPos] = useState<SlotPosition | "">("");
+  const [prefStaffSearch, setPrefStaffSearch] = useState("");
   const [editingReqId, setEditingReqId] = useState<string | null>(null);
   const [reqEmpId, setReqEmpId] = useState("");
   const [reqPos, setReqPos] = useState<SlotPosition>(1);
   const [reqExpires, setReqExpires] = useState("");
+  const [reqStaffSearch, setReqStaffSearch] = useState("");
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState("");
   const [groupEmpIds, setGroupEmpIds] = useState<string[]>([]);
@@ -1483,6 +1565,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     setStatusBanner("Preference saved.");
     setPrefEmpId("");
     setPrefPos("");
+    setPrefStaffSearch("");
     await loadPlannerData(shiftDate, selectedChamberId);
   }
 
@@ -1508,6 +1591,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     setReqEmpId("");
     setReqPos(1);
     setReqExpires("");
+    setReqStaffSearch("");
     await loadPlannerData(shiftDate, selectedChamberId);
   }
 
@@ -1524,6 +1608,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       setEditingReqId(null);
       setReqEmpId("");
       setReqExpires("");
+      setReqStaffSearch("");
     }
     await loadPlannerData(shiftDate, selectedChamberId);
   }
@@ -2516,19 +2601,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
             <form onSubmit={handleSavePreference} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
               <h2 className="text-sm font-bold text-slate-900">Preferred Slot</h2>
               <p className="text-xs text-slate-500">Applies every shift when available.</p>
-              <select
-                required
-                value={prefEmpId}
-                onChange={(e) => setPrefEmpId(e.target.value)}
-                className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-sm"
-              >
-                <option value="">Select staff…</option>
-                {allEmployees.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.username}
-                  </option>
-                ))}
-              </select>
+              <SearchableStaffSelect
+                employees={allEmployees}
+                selectedId={prefEmpId}
+                onSelect={setPrefEmpId}
+                searchQuery={prefStaffSearch}
+                onSearchChange={setPrefStaffSearch}
+                ariaLabel="Search staff for preferred slot"
+                employeeNameMap={employeeNameMap}
+              />
               <select
                 value={prefPos}
                 onChange={(e) => setPrefPos(e.target.value === "" ? "" : (Number(e.target.value) as SlotPosition))}
@@ -2541,7 +2622,11 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                   </option>
                 ))}
               </select>
-              <button type="submit" className="w-full min-h-[40px] rounded-lg bg-slate-900 text-sm font-semibold text-white">
+              <button
+                type="submit"
+                disabled={!prefEmpId}
+                className="w-full min-h-[40px] rounded-lg bg-slate-900 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
                 Save preference
               </button>
             </form>
@@ -2572,6 +2657,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                             onClick={() => {
                               setPrefEmpId(p.employee_id);
                               setPrefPos(p.first_position ?? "");
+                              setPrefStaffSearch("");
                             }}
                             className="rounded border border-slate-300 px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50"
                           >
@@ -2603,19 +2689,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 Leave expiry blank to keep it <strong>permanent (every shift they work)</strong>.
                 Beats friend groups. No medical reason is stored.
               </p>
-              <select
-                required
-                value={reqEmpId}
-                onChange={(e) => setReqEmpId(e.target.value)}
-                className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-sm"
-              >
-                <option value="">Select staff…</option>
-                {allEmployees.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.username}
-                  </option>
-                ))}
-              </select>
+              <SearchableStaffSelect
+                employees={allEmployees}
+                selectedId={reqEmpId}
+                onSelect={setReqEmpId}
+                searchQuery={reqStaffSearch}
+                onSearchChange={setReqStaffSearch}
+                ariaLabel="Search staff for fixed requirement"
+                employeeNameMap={employeeNameMap}
+              />
               <select
                 value={reqPos}
                 onChange={(e) => setReqPos(Number(e.target.value) as SlotPosition)}
@@ -2639,7 +2721,11 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 />
               </label>
               <div className="flex gap-2">
-                <button type="submit" className="flex-1 min-h-[40px] rounded-lg bg-purple-700 text-sm font-semibold text-white">
+                <button
+                  type="submit"
+                  disabled={!reqEmpId}
+                  className="flex-1 min-h-[40px] rounded-lg bg-purple-700 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
                   {editingReqId ? "Update requirement" : "Save requirement"}
                 </button>
                 {editingReqId && (
@@ -2650,6 +2736,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                       setReqEmpId("");
                       setReqPos(1);
                       setReqExpires("");
+                      setReqStaffSearch("");
                     }}
                     className="min-h-[40px] rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700"
                   >
@@ -2694,6 +2781,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                             setReqEmpId(r.employee_id);
                             setReqPos(r.position);
                             setReqExpires(r.expires_on ?? "");
+                            setReqStaffSearch("");
                           }}
                           className="rounded border border-slate-300 px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50"
                         >

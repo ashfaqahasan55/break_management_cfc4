@@ -19,6 +19,12 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
   }, [initialSettings]);
 
   const [autoAlloc, setAutoAlloc] = useState<boolean>(Boolean(map.get("auto_allocation_enabled") ?? false));
+  const [bulkPasteScan, setBulkPasteScan] = useState<boolean>(
+    map.has("bulk_paste_scan_enabled") ? Boolean(map.get("bulk_paste_scan_enabled")) : true
+  );
+  const [selfBreakCheckin, setSelfBreakCheckin] = useState<boolean>(
+    map.has("self_break_checkin_enabled") ? Boolean(map.get("self_break_checkin_enabled")) : true
+  );
   const [maxSlotDiff, setMaxSlotDiff] = useState<number>(Number(map.get("max_slot_diff") ?? 2));
   const [friendGroupMax, setFriendGroupMax] = useState<number>(Number(map.get("friend_group_max_size") ?? 4));
   const [lateGrace, setLateGrace] = useState<number>(Number(map.get("late_grace_minutes") ?? 15));
@@ -37,7 +43,7 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  async function saveSetting(key: string, value: unknown) {
+  async function saveSetting(key: string, value: unknown, immediate = false) {
     setBanner(null);
     setSavingKey(key);
     try {
@@ -49,7 +55,12 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
       if (error) {
         setBanner({ kind: "err", text: error.message });
       } else {
-        setBanner({ kind: "ok", text: `Saved "${key}". Applies to future shifts (each shift keeps its own copy).` });
+        setBanner({
+          kind: "ok",
+          text: immediate
+            ? `Saved "${key}". Takes effect immediately.`
+            : `Saved "${key}". Applies to future shifts (each shift keeps its own copy).`,
+        });
       }
     } finally {
       setSavingKey(null);
@@ -105,6 +116,58 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
           }`}
         >
           {autoAlloc ? "Enabled (ON)" : "Disabled (OFF)"}
+        </button>
+      </section>
+
+      {/* Legacy Google Sheet bulk paste scan toggle */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">Legacy sheet bulk paste scan</h2>
+          <p className="text-xs text-slate-600">
+            Shows the &ldquo;Paste Scan&rdquo; button on the Live Board so you can copy usernames
+            from your legacy Google Sheet and scan them out or back in bulk. Turn off once the
+            sheet is retired.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={savingKey === "bulk_paste_scan_enabled"}
+          onClick={() => {
+            const next = !bulkPasteScan;
+            setBulkPasteScan(next);
+            saveSetting("bulk_paste_scan_enabled", next);
+          }}
+          className={`min-h-[42px] rounded-lg px-5 text-sm font-semibold transition ${
+            bulkPasteScan ? "bg-emerald-700 text-white" : "bg-slate-200 text-slate-800 hover:bg-slate-300"
+          }`}
+        >
+          {bulkPasteScan ? "Enabled (ON)" : "Disabled (OFF)"}
+        </button>
+      </section>
+
+      {/* Self-service break check-in toggle (/my-break) */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">Staff self-service break check-in (/my-break)</h2>
+          <p className="text-xs text-slate-600">
+            Allows staff on <span className="font-mono">/my-break</span> to sign out and back in for
+            their scheduled breaks starting 5 minutes before the slot. Takes effect immediately. Turn
+            off if you want managers to scan breaks manually.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={savingKey === "self_break_checkin_enabled"}
+          onClick={() => {
+            const next = !selfBreakCheckin;
+            setSelfBreakCheckin(next);
+            saveSetting("self_break_checkin_enabled", next, true);
+          }}
+          className={`min-h-[42px] rounded-lg px-5 text-sm font-semibold transition ${
+            selfBreakCheckin ? "bg-emerald-700 text-white" : "bg-slate-200 text-slate-800 hover:bg-slate-300"
+          }`}
+        >
+          {selfBreakCheckin ? "Enabled (ON)" : "Disabled (OFF)"}
         </button>
       </section>
 

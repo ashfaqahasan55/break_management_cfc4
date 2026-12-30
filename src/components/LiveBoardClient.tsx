@@ -36,6 +36,7 @@ import {
   computeStationDiff,
   parseGoogleSheetStations,
 } from "@/lib/station-paste-parser";
+import { parseBulkScanUsernames } from "@/lib/bulk-scan-parser";
 import type { Chamber, Employee, Shift, ShiftMember } from "@/lib/types";
 
 interface ExtendedShiftMember extends ShiftMember {
@@ -143,9 +144,11 @@ const STATUS_BADGE: Record<LiveStatus, string> = {
 export function LiveBoardClient({
   initialChambers,
   initialShiftDate,
+  initialBulkPasteScanEnabled = true,
 }: {
   initialChambers: Chamber[];
   initialShiftDate: string;
+  initialBulkPasteScanEnabled?: boolean;
 }) {
   const supabase = useMemo(() => createClient(), []);
   const [shiftDate, setShiftDate] = useState(initialShiftDate);
@@ -180,6 +183,19 @@ export function LiveBoardClient({
   // Update Stations paste modal
   const [showStationModal, setShowStationModal] = useState(false);
   const [stationPasteText, setStationPasteText] = useState("");
+
+  // Legacy Google Sheet bulk paste scan modal (toggleable in Settings)
+  const [bulkPasteScanEnabled, setBulkPasteScanEnabled] = useState(initialBulkPasteScanEnabled);
+  const [showBulkScanModal, setShowBulkScanModal] = useState(false);
+  const [bulkScanMode, setBulkScanMode] = useState<"out" | "back">("out");
+  const [bulkScanSlotFilter, setBulkScanSlotFilter] = useState<string>("all");
+  const [bulkScanText, setBulkScanText] = useState("");
+  const [bulkScanResult, setBulkScanResult] = useState<{
+    ok: number;
+    skipped: number;
+    conflicts: number;
+    errors: string[];
+  } | null>(null);
 
   // Transfer modal & chamber moves log
   const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
@@ -270,6 +286,7 @@ export function LiveBoardClient({
         { data: memberRows, error: mErr },
         { data: slotRows },
         { data: hRows },
+        { data: bulkScanSetting },
       ] = await Promise.all([
         supabase
           .from("shift_members")
@@ -288,7 +305,19 @@ export function LiveBoardClient({
           .eq("shift_id", loadedShift.id)
           .eq("chamber_id", selectedChamberId)
           .order("hour_at", { ascending: true }),
+        supabase
+          .from("settings")
+          .select("value")
+          .is("chamber_id", null)
+          .eq("key", "bulk_paste_scan_enabled")
+          .maybeSingle(),
       ]);
+
+      if (bulkScanSetting && bulkScanSetting.value !== undefined) {
+        setBulkPasteScanEnabled(Boolean(bulkScanSetting.value));
+      } else {
+        setBulkPasteScanEnabled(true);
+      }
 
       if (mErr) {
         setErrorBanner(mErr.message);
@@ -578,6 +607,328 @@ export function LiveBoardClient({
     const diff = computeStationDiff(parsed.rows, currentMap);
     return { parsed, diff };
   }, [stationPasteText, members]);
+
+  const bulkScanPreview = useMemo(() => {
+    if (!bulkScanText.trim()) return null;
+    const parsed = parseBulkScanUsernames(bulkScanText);
+    const rowByUsername = new Map(
+      rows.map((r) => [r.member.employee.username.toUpperCase(), r])
+    );
+    const targetSlot =
+      bulkScanMode === "out" && bulkScanSlotFilter !== "all"
+        ? slotOptions.find((o) => o.value === bulkScanSlotFilter) ?? null
+        : null;
+
+    type ItemKind = "ready" | "ready_auto_assign" | "skipped" | "unknown" | "invalid" | "duplicate";
+    interface BulkPreviewItem {
+      lineNumber: number;
+      username: string;
+      kind: ItemKind;
+      label: string;
+      member?: ExtendedShiftMember;
+      breakNo?: 1 | 2;
+      autoAssignBreakNo?: 1 | 2;
+    }
+
+    const items: BulkPreviewItem[] = [];
+    let readyCount = 0;
+    let skippedCount = 0;
+    let unknownCount = 0;
+    let invalidOrDupCount = 0;
+
+    for (const token of parsed.tokens) {
+      if (token.status === "invalid") {
+        invalidOrDupCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.raw,
+          kind: "invalid",
+          label: token.reason ?? "Invalid username",
+        });
+        continue;
+      }
+      if (token.status === "duplicate_in_paste") {
+        invalidOrDupCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "duplicate",
+          label: "Repeated in paste (skipped)",
+        });
+        continue;
+      }
+
+      const row = rowByUsername.get(token.username);
+      if (!row) {
+        unknownCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "unknown",
+          label: "Not on this chamber's shift",
+        });
+        continue;
+      }
+
+      if (row.member.gone_at) {
+        skippedCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "skipped",
+          label: "Already gone home",
+        });
+        continue;
+      }
+
+      if (row.member.moved_to_area) {
+        skippedCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "skipped",
+          label: `Moved to ${row.member.moved_to_area}`,
+        });
+        continue;
+      }
+
+      const outBreak =
+        row.firstBreak && row.firstBreak.startedAt && !row.firstBreak.returnedAt
+          ? row.firstBreak
+          : row.secondBreak && row.secondBreak.startedAt && !row.secondBreak.returnedAt
+          ? row.secondBreak
+          : null;
+
+      const nextUnstarted =
+        row.firstBreak && !row.firstBreak.startedAt
+          ? row.firstBreak
+          : row.secondBreak && !row.secondBreak.startedAt
+          ? row.secondBreak
+          : null;
+
+      if (bulkScanMode === "back") {
+        if (!outBreak) {
+          skippedCount += 1;
+          items.push({
+            lineNumber: token.lineNumber,
+            username: token.username,
+            kind: "skipped",
+            label: "Not currently out on a break",
+          });
+          continue;
+        }
+        readyCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "ready",
+          label: `Scan Back from B${outBreak.breakNo} (out ${formatLondonTime(outBreak.startedAt)})`,
+          member: row.member,
+          breakNo: outBreak.breakNo,
+        });
+      } else {
+        if (outBreak) {
+          skippedCount += 1;
+          items.push({
+            lineNumber: token.lineNumber,
+            username: token.username,
+            kind: "skipped",
+            label: `Already out on B${outBreak.breakNo}`,
+          });
+          continue;
+        }
+        if (!nextUnstarted) {
+          const st = row.member.shift_type.toLowerCase();
+          const autoBreakNo: 1 | 2 | null = !row.firstBreak
+            ? 1
+            : !row.secondBreak && st !== "10pm" && st !== "infill"
+            ? 2
+            : null;
+          if (!autoBreakNo) {
+            skippedCount += 1;
+            items.push({
+              lineNumber: token.lineNumber,
+              username: token.username,
+              kind: "skipped",
+              label: "All breaks already used",
+            });
+            continue;
+          }
+          readyCount += 1;
+          items.push({
+            lineNumber: token.lineNumber,
+            username: token.username,
+            kind: "ready_auto_assign",
+            label: targetSlot
+              ? `Auto-assign ${targetSlot.label} & Scan Out`
+              : `Auto-assign nearest B${autoBreakNo} slot & Scan Out`,
+            member: row.member,
+            autoAssignBreakNo: autoBreakNo,
+          });
+          continue;
+        }
+        if (
+          targetSlot &&
+          (nextUnstarted.breakNo !== targetSlot.breakNo ||
+            nextUnstarted.startsAt !== targetSlot.startsAt)
+        ) {
+          skippedCount += 1;
+          items.push({
+            lineNumber: token.lineNumber,
+            username: token.username,
+            kind: "skipped",
+            label: `Booked for B${nextUnstarted.breakNo} · ${formatLondonTime(nextUnstarted.startsAt)} (not ${targetSlot.label})`,
+          });
+          continue;
+        }
+        readyCount += 1;
+        items.push({
+          lineNumber: token.lineNumber,
+          username: token.username,
+          kind: "ready",
+          label: `Scan Out for B${nextUnstarted.breakNo} (${formatLondonTime(nextUnstarted.startsAt)})`,
+          member: row.member,
+          breakNo: nextUnstarted.breakNo,
+        });
+      }
+    }
+
+    return { items, readyCount, skippedCount, unknownCount, invalidOrDupCount };
+  }, [bulkScanText, bulkScanMode, bulkScanSlotFilter, rows, slotOptions]);
+
+  async function handleApplyBulkScan() {
+    if (!bulkScanPreview || bulkScanPreview.readyCount === 0 || !shift) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    setBulkScanResult(null);
+
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — bulk scan NOT saved.");
+      playScanTone("invalid", soundEnabled);
+      return;
+    }
+
+    setSaving(true);
+    const errors: string[] = [];
+    let conflicts = 0;
+    const bulkItems: { shift_member_id: string; expected_version: number; break_no: 1 | 2 }[] = [];
+
+    try {
+      let availableSlots = slots;
+      const needsAutoAssign = bulkScanPreview.items.some((i) => i.kind === "ready_auto_assign");
+      if (needsAutoAssign && availableSlots.length === 0) {
+        const { data: ensuredSlots } = await supabase.rpc("ensure_break_slots", {
+          p_shift_id: shift.id,
+          p_chamber_id: selectedChamberId,
+        });
+        if (ensuredSlots) {
+          availableSlots = ensuredSlots as BreakSlotRow[];
+          setSlots(availableSlots);
+        }
+      }
+
+      const targetSlot =
+        bulkScanMode === "out" && bulkScanSlotFilter !== "all"
+          ? slotOptions.find((o) => o.value === bulkScanSlotFilter) ?? null
+          : null;
+
+      for (const item of bulkScanPreview.items) {
+        if (!item.member) continue;
+        if (item.kind === "ready" && item.breakNo) {
+          bulkItems.push({
+            shift_member_id: item.member.id,
+            expected_version: item.member.version,
+            break_no: item.breakNo,
+          });
+        } else if (item.kind === "ready_auto_assign" && item.autoAssignBreakNo) {
+          let chosenSlot: BreakSlotRow | undefined;
+          if (targetSlot) {
+            chosenSlot = availableSlots.find(
+              (s) => s.break_no === targetSlot.breakNo && s.starts_at === targetSlot.startsAt
+            );
+          }
+          if (!chosenSlot) {
+            const currentMs = Date.now();
+            chosenSlot = availableSlots
+              .filter((s) => s.break_no === item.autoAssignBreakNo)
+              .sort(
+                (a, b) =>
+                  Math.abs(new Date(a.starts_at).getTime() - currentMs) -
+                  Math.abs(new Date(b.starts_at).getTime() - currentMs)
+              )[0];
+          }
+          if (!chosenSlot) {
+            errors.push(`${item.username}: no slot configured for Break ${item.autoAssignBreakNo}`);
+            continue;
+          }
+
+          const { data: assignRes, error: assignErr } = await supabase.rpc("override_assignment", {
+            p_shift_member_id: item.member.id,
+            p_expected_version: item.member.version,
+            p_break_no: chosenSlot.break_no,
+            p_slot_id: chosenSlot.id,
+            p_source: "manual",
+            p_reason: "Auto-assigned on Live Board bulk paste scan",
+            p_request_id: makeRequestId("bulk_paste_auto_assign"),
+          });
+          if (assignErr) {
+            errors.push(`${item.username}: ${assignErr.message}`);
+            continue;
+          }
+          const assignPayload = assignRes as { status: string; message?: string };
+          if (assignPayload.status === "conflict") {
+            conflicts += 1;
+            continue;
+          }
+          bulkItems.push({
+            shift_member_id: item.member.id,
+            expected_version: item.member.version + 1,
+            break_no: chosenSlot.break_no as 1 | 2,
+          });
+        }
+      }
+
+      let ok = 0;
+      if (bulkItems.length > 0) {
+        const rpcAction = bulkScanMode === "out" ? "started" : "back";
+        const { data: bulkRes, error: bulkErr } = await supabase.rpc("bulk_live_action", {
+          p_items: bulkItems,
+          p_action: rpcAction,
+          p_request_id: makeRequestId(`bulk_paste_${rpcAction}`),
+        });
+        if (bulkErr) {
+          setErrorBanner(bulkErr.message);
+          playScanTone("invalid", soundEnabled);
+          return;
+        }
+        const payload = bulkRes as { ok?: number; conflicts?: number };
+        ok = payload.ok ?? 0;
+        conflicts += payload.conflicts ?? 0;
+      }
+
+      const skippedTotal =
+        bulkScanPreview.skippedCount +
+        bulkScanPreview.unknownCount +
+        bulkScanPreview.invalidOrDupCount;
+
+      setBulkScanResult({ ok, skipped: skippedTotal, conflicts, errors });
+      playScanTone(ok > 0 ? "success" : "duplicate", soundEnabled);
+      const verb = bulkScanMode === "out" ? "Scanned OUT" : "Scanned BACK";
+      setStatusBanner(
+        `${verb} ${ok} staff${skippedTotal > 0 ? ` (${skippedTotal} skipped)` : ""}${
+          conflicts > 0 ? ` · ${conflicts} conflict(s)` : ""
+        }.`
+      );
+      await loadData();
+
+      if (errors.length === 0 && conflicts === 0) {
+        setBulkScanText("");
+        setShowBulkScanModal(false);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function runAction(
     member: ExtendedShiftMember,
@@ -1304,6 +1655,19 @@ export function LiveBoardClient({
             onChange={(e) => setShiftDate(e.target.value)}
             className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium"
           />
+          {bulkPasteScanEnabled && (
+            <button
+              type="button"
+              onClick={() => {
+                setBulkScanResult(null);
+                setShowBulkScanModal(true);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+            >
+              <Barcode className="h-3.5 w-3.5" />
+              <span>Paste Scan</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowStationModal(true)}
@@ -1882,6 +2246,185 @@ export function LiveBoardClient({
             </table>
           </div>
         </section>
+      )}
+
+      {/* Legacy Google Sheet Bulk Paste Scan Modal */}
+      {showBulkScanModal && bulkPasteScanEnabled && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Bulk Paste Scan</h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Copy usernames from your legacy Google Sheet (single column or full rows) and
+                  paste below to scan staff out or back in bulk.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkScanModal(false)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex gap-1 rounded-xl bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkScanMode("out");
+                    setBulkScanResult(null);
+                  }}
+                  className={`min-h-[38px] rounded-lg px-4 text-xs font-bold transition ${
+                    bulkScanMode === "out"
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "text-slate-700 hover:bg-white/70"
+                  }`}
+                >
+                  Scan Out (Start break)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkScanMode("back");
+                    setBulkScanResult(null);
+                  }}
+                  className={`min-h-[38px] rounded-lg px-4 text-xs font-bold transition ${
+                    bulkScanMode === "back"
+                      ? "bg-emerald-700 text-white shadow-sm"
+                      : "text-slate-700 hover:bg-white/70"
+                  }`}
+                >
+                  Scan Back (Return)
+                </button>
+              </div>
+
+              {bulkScanMode === "out" && (
+                <select
+                  aria-label="Lock bulk scan out to a specific slot"
+                  value={bulkScanSlotFilter}
+                  onChange={(e) => setBulkScanSlotFilter(e.target.value)}
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                >
+                  <option value="all">Any slot</option>
+                  {slotOptions.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <textarea
+              rows={5}
+              value={bulkScanText}
+              onChange={(e) => {
+                setBulkScanText(e.target.value);
+                setBulkScanResult(null);
+              }}
+              placeholder={"Paste usernames from Google Sheet…\nKAURA20\nSMITHJ1\tAZ02B05\tOut"}
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs uppercase focus:border-slate-500 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+            />
+
+            {bulkScanResult && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 space-y-1">
+                <div className="font-semibold">
+                  Done: {bulkScanResult.ok} scanned · {bulkScanResult.skipped} skipped ·{" "}
+                  {bulkScanResult.conflicts} conflict(s)
+                </div>
+                {bulkScanResult.errors.length > 0 && (
+                  <ul className="list-disc pl-4 text-[11px]">
+                    {bulkScanResult.errors.map((err, idx) => (
+                      <li key={idx}>{err}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {bulkScanPreview && (
+              <div className="flex min-h-0 flex-1 flex-col space-y-2">
+                <div className="flex flex-wrap gap-2 text-xs font-semibold">
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-emerald-800">
+                    Ready: {bulkScanPreview.readyCount}
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
+                    Skipped: {bulkScanPreview.skippedCount}
+                  </span>
+                  <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">
+                    Not on shift: {bulkScanPreview.unknownCount}
+                  </span>
+                  <span className="rounded-full bg-red-100 px-2.5 py-1 text-red-800">
+                    Invalid / Dup: {bulkScanPreview.invalidOrDupCount}
+                  </span>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                  {bulkScanPreview.items.map((item) => (
+                    <div
+                      key={`${item.lineNumber}-${item.username}`}
+                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                    >
+                      <span className="font-mono font-bold text-slate-900">{item.username}</span>
+                      <span
+                        className={`text-right font-medium ${
+                          item.kind === "ready"
+                            ? "text-emerald-700"
+                            : item.kind === "ready_auto_assign"
+                            ? "text-indigo-700"
+                            : item.kind === "unknown"
+                            ? "text-amber-700"
+                            : item.kind === "invalid"
+                            ? "text-red-700"
+                            : "text-slate-500"
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-slate-500">
+                You can disable this tool anytime in <strong>Settings</strong>.
+              </span>
+              <div className="flex items-center gap-2">
+                {bulkScanText && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setBulkScanText("");
+                      setBulkScanResult(null);
+                    }}
+                    className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={saving || !bulkScanPreview || bulkScanPreview.readyCount === 0}
+                  onClick={handleApplyBulkScan}
+                  className={`min-h-[42px] rounded-lg px-5 text-sm font-semibold text-white transition disabled:opacity-50 ${
+                    bulkScanMode === "out"
+                      ? "bg-indigo-600 hover:bg-indigo-700"
+                      : "bg-emerald-700 hover:bg-emerald-800"
+                  }`}
+                >
+                  {bulkScanMode === "out" ? "Scan Out" : "Scan Back"}{" "}
+                  {bulkScanPreview?.readyCount ?? 0} staff
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Update Stations Paste Modal */}
