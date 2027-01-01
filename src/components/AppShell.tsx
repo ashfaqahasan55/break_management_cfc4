@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   ClipboardList,
   Clock,
   Droplets,
+  Loader2,
   LogOut,
   Settings,
   ShieldCheck,
@@ -96,11 +97,11 @@ function AppShellInner({
   );
   const pathname = usePathname();
   const router = useRouter();
-  const [isPending, startTransition] = useTransition();
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [clock, setClock] = useState<{ time: string; zone: string } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const isNavigating = pendingHref !== null && pendingHref !== pathname;
 
   const initials = getInitials(managerName);
   const roleLabel = canManageSettings ? "Admin" : "Manager";
@@ -149,6 +150,7 @@ function AppShellInner({
       const Icon = item.icon;
       const currentHref = pendingHref ?? pathname;
       const isActive = currentHref === item.href || currentHref.startsWith(`${item.href}/`);
+      const isItemPending = pendingHref === item.href && pathname !== item.href;
       if (item.stage) {
         return (
           <span
@@ -173,17 +175,24 @@ function AppShellInner({
           onClick={(e) => {
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
             if (pathname === item.href) return;
-            e.preventDefault();
+            // Let <Link> navigate natively so Next.js immediately swaps to loading.tsx
+            // instead of freezing the old page inside startTransition.
             setPendingHref(item.href);
-            startTransition(() => {
-              router.push(item.href);
-            });
           }}
-          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 ${
+          className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg text-xs font-semibold transition-all duration-100 active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 ${
             compact ? "min-h-[34px] px-2.5 py-1.5" : "min-h-[36px] px-3 py-1.5"
           } ${isActive ? chamberTheme.navActive : chamberTheme.navInactive}`}
         >
-          <Icon className={`h-3.5 w-3.5 ${isActive ? chamberTheme.navActiveIcon : "text-slate-400"}`} />
+          {isItemPending ? (
+            <Loader2
+              className={`h-3.5 w-3.5 animate-spin ${chamberTheme.navActiveIcon}`}
+              aria-hidden="true"
+            />
+          ) : (
+            <Icon
+              className={`h-3.5 w-3.5 ${isActive ? chamberTheme.navActiveIcon : "text-slate-400"}`}
+            />
+          )}
           <span>{item.label}</span>
           {isActive && (
             <span
@@ -209,16 +218,33 @@ function AppShellInner({
             className={`h-1 w-full transition-colors duration-200 ${chamberTheme.headerStrip}`}
           />
         )}
-        {isPending && (
-          <div className="absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-slate-100">
-            <div className="h-full w-1/2 bg-slate-900 animate-nav-progress will-change-transform" />
+        {isNavigating && (
+          <div
+            role="progressbar"
+            aria-label="Loading page"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-40 h-1 overflow-hidden bg-slate-200/70"
+          >
+            <div
+              className={`h-full w-1/2 animate-nav-progress will-change-transform ${
+                chamberTheme.isChill
+                  ? "bg-sky-600"
+                  : chamberTheme.isAmbient
+                    ? "bg-orange-500"
+                    : "bg-slate-900"
+              }`}
+            />
           </div>
         )}
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-2">
           <div className="flex items-center gap-5 min-w-0">
             <Link
               href="/live"
-              className="flex shrink-0 items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                if (pathname === "/live") return;
+                setPendingHref("/live");
+              }}
+              className="flex shrink-0 items-center gap-2.5 rounded-lg transition-transform active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
             >
               <div
                 className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-bold tracking-tight text-white shadow-xs transition-colors duration-200 ${
@@ -348,7 +374,12 @@ function AppShellInner({
                     <Link
                       href="/settings"
                       role="menuitem"
-                      onClick={() => setMenuOpen(false)}
+                      onClick={(e) => {
+                        setMenuOpen(false);
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                        if (pathname === "/settings") return;
+                        setPendingHref("/settings");
+                      }}
                       className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
                     >
                       <Settings className="h-3.5 w-3.5 text-slate-400" />

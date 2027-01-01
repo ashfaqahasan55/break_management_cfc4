@@ -81,7 +81,7 @@ export async function fetchBreakHistory(
       shiftIds.push(s.id);
     }
 
-    // 2. Shift members for those shifts
+    // 2. Shift members for those shifts (all chunks in parallel)
     type RawMember = {
       id: string;
       shift_id: string;
@@ -92,42 +92,33 @@ export async function fetchBreakHistory(
       shift_type: string;
     };
 
+    const memberResults = await Promise.all(
+      chunkArray(shiftIds, 40).map(async (shiftChunk) => {
+        let query = supabase
+          .from("shift_members")
+          .select("id, shift_id, employee_id, chamber_id, station, new_station, shift_type")
+          .in("shift_id", shiftChunk);
+
+        if (employeeId) {
+          query = query.eq("employee_id", employeeId);
+        }
+        if (chamberId) {
+          query = query.eq("chamber_id", chamberId);
+        }
+
+        return query;
+      })
+    );
+
     const rawMembers: RawMember[] = [];
-    for (const shiftChunk of chunkArray(shiftIds, 40)) {
-      let query = supabase
-        .from("shift_members")
-        .select("id, shift_id, employee_id, chamber_id, station, new_station, shift_type")
-        .in("shift_id", shiftChunk);
-
-      if (employeeId) {
-        query = query.eq("employee_id", employeeId);
-      }
-      if (chamberId) {
-        query = query.eq("chamber_id", chamberId);
-      }
-
-      const { data: mRows, error: mErr } = await query;
+    for (const { data: mRows, error: mErr } of memberResults) {
       if (mErr) return { records: [], error: extractErrorMessage(mErr) };
       if (mRows) rawMembers.push(...(mRows as RawMember[]));
     }
 
     if (rawMembers.length === 0) return { records: [], error: null };
 
-    // 3. Employees lookup
-    const employeeIds = Array.from(new Set(rawMembers.map((m) => m.employee_id)));
-    const empById = new Map<string, { username: string; display_name: string | null }>();
-    for (const empChunk of chunkArray(employeeIds, 100)) {
-      const { data: eRows, error: eErr } = await supabase
-        .from("employees")
-        .select("id, username, display_name")
-        .in("id", empChunk);
-      if (eErr) return { records: [], error: extractErrorMessage(eErr) };
-      for (const e of (eRows ?? []) as { id: string; username: string; display_name: string | null }[]) {
-        empById.set(e.id, { username: e.username, display_name: e.display_name });
-      }
-    }
-
-    // 4. Assignments for those shift members
+    // 3. Fetch employees and assignments in parallel (all chunks in parallel)
     type RawAssignment = {
       shift_member_id: string;
       break_no: number;
@@ -137,25 +128,55 @@ export async function fetchBreakHistory(
       returned_at: string | null;
     };
 
+    const employeeIds = Array.from(new Set(rawMembers.map((m) => m.employee_id)));
     const memberIds = rawMembers.map((m) => m.id);
+
+    const [empResults, assignmentResults] = await Promise.all([
+      Promise.all(
+        chunkArray(employeeIds, 100).map((empChunk) =>
+          supabase
+            .from("employees")
+            .select("id, username, display_name")
+            .in("id", empChunk)
+        )
+      ),
+      Promise.all(
+        chunkArray(memberIds, 100).map((mChunk) =>
+          supabase
+            .from("assignments")
+            .select("shift_member_id, break_no, slot_id, minutes, started_at, returned_at")
+            .in("shift_member_id", mChunk)
+        )
+      ),
+    ]);
+
+    const empById = new Map<string, { username: string; display_name: string | null }>();
+    for (const { data: eRows, error: eErr } of empResults) {
+      if (eErr) return { records: [], error: extractErrorMessage(eErr) };
+      for (const e of (eRows ?? []) as { id: string; username: string; display_name: string | null }[]) {
+        empById.set(e.id, { username: e.username, display_name: e.display_name });
+      }
+    }
+
     const rawAssignments: RawAssignment[] = [];
-    for (const mChunk of chunkArray(memberIds, 100)) {
-      const { data: aRows, error: aErr } = await supabase
-        .from("assignments")
-        .select("shift_member_id, break_no, slot_id, minutes, started_at, returned_at")
-        .in("shift_member_id", mChunk);
+    for (const { data: aRows, error: aErr } of assignmentResults) {
       if (aErr) return { records: [], error: extractErrorMessage(aErr) };
       if (aRows) rawAssignments.push(...(aRows as RawAssignment[]));
     }
 
-    // 5. Break slot times lookup
+    // 4. Break slot times lookup (all chunks in parallel)
     const slotIds = Array.from(new Set(rawAssignments.map((a) => a.slot_id).filter(Boolean)));
+    const slotResults = await Promise.all(
+      chunkArray(slotIds, 100).map((sChunk) =>
+        supabase
+          .from("break_slots")
+          .select("id, starts_at")
+          .in("id", sChunk)
+      )
+    );
+
     const slotStartById = new Map<string, string>();
-    for (const sChunk of chunkArray(slotIds, 100)) {
-      const { data: slRows, error: slErr } = await supabase
-        .from("break_slots")
-        .select("id, starts_at")
-        .in("id", sChunk);
+    for (const { data: slRows, error: slErr } of slotResults) {
       if (slErr) return { records: [], error: extractErrorMessage(slErr) };
       for (const sl of (slRows ?? []) as { id: string; starts_at: string }[]) {
         slotStartById.set(sl.id, sl.starts_at);

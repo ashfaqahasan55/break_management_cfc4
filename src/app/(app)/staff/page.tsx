@@ -1,8 +1,10 @@
+import { Suspense } from "react";
 import { createClient } from "@/lib/supabase/server";
 import { StaffProfilesClient } from "@/components/StaffProfilesClient";
+import { StaffSkeleton } from "@/components/PageSkeletons";
 import type { Chamber, Employee } from "@/lib/types";
 
-export default async function StaffPage() {
+async function StaffContent() {
   const supabase = await createClient();
 
   const [{ data: chambers }, { data: employees }] = await Promise.all([
@@ -15,5 +17,13 @@ export default async function StaffPage() {
       initialChambers={(chambers ?? []) as Chamber[]}
       initialEmployees={(employees ?? []) as Employee[]}
     />
+  );
+}
+
+export default function StaffPage() {
+  return (
+    <Suspense fallback={<StaffSkeleton />}>
+      <StaffContent />
+    </Suspense>
   );
 }

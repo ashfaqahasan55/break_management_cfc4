@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Check,
@@ -65,6 +65,85 @@ export function SettingsClient({
 }) {
   const supabase = useMemo(() => createClient(), []);
   const [tab, setTab] = useState<"general" | "managers" | "audit">("general");
+  const [auditEvents, setAuditEvents] = useState<AuditEventRow[]>(initialEvents);
+  const [auditLoaded, setAuditLoaded] = useState<boolean>(initialEvents.length > 0);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
+  const loadAuditEvents = useCallback(async () => {
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const [{ data: rawEvents, error: eventsError }, { data: managerNames }] = await Promise.all([
+        supabase
+          .from("events")
+          .select(
+            "id, shift_member_id, manager_id, type, old, new, reason, created_at, request_id, shift_member:shift_members(chamber_id, employee:employees(username, display_name))"
+          )
+          .order("created_at", { ascending: false })
+          .limit(500),
+        supabase.from("managers").select("id, display_name"),
+      ]);
+
+      if (eventsError) {
+        setAuditError(eventsError.message);
+        return;
+      }
+
+      const managerNameById: Record<string, string> = {};
+      for (const m of (managerNames ?? []) as { id: string; display_name: string }[]) {
+        managerNameById[m.id] = m.display_name;
+      }
+
+      type EmbeddedShiftMember = {
+        chamber_id: string;
+        employee:
+          | { username: string; display_name: string | null }
+          | { username: string; display_name: string | null }[]
+          | null;
+      };
+
+      const mapped: AuditEventRow[] = (rawEvents ?? []).map((e) => {
+        const rawMember = e.shift_member as unknown as
+          | EmbeddedShiftMember
+          | EmbeddedShiftMember[]
+          | null;
+        const mInfo = Array.isArray(rawMember) ? (rawMember[0] ?? null) : rawMember;
+        const emp = mInfo
+          ? Array.isArray(mInfo.employee)
+            ? (mInfo.employee[0] ?? null)
+            : mInfo.employee
+          : null;
+        return {
+          id: e.id as string,
+          type: e.type as string,
+          reason: (e.reason as string | null) ?? null,
+          created_at: e.created_at as string,
+          request_id: e.request_id as string,
+          old: e.old ?? null,
+          new: e.new ?? null,
+          manager_id: (e.manager_id as string | null) ?? null,
+          manager_name: e.manager_id ? (managerNameById[e.manager_id as string] ?? "Manager") : null,
+          staff_username: emp?.username ?? null,
+          staff_display_name: emp?.display_name ?? null,
+          chamber_name: mInfo ? (chamberNameById[mInfo.chamber_id] ?? null) : null,
+        };
+      });
+
+      setAuditEvents(mapped);
+      setAuditLoaded(true);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : "Could not load audit log.");
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [supabase, chamberNameById]);
+
+  useEffect(() => {
+    if (tab === "audit" && !auditLoaded && !auditLoading) {
+      void loadAuditEvents();
+    }
+  }, [tab, auditLoaded, auditLoading, loadAuditEvents]);
 
   const map = useMemo(() => {
     const m = new Map<string, unknown>();
@@ -300,7 +379,12 @@ export function SettingsClient({
               count: initialManagers.length,
               icon: ShieldCheck,
             },
-            { id: "audit", label: "Audit Log", count: initialEvents.length, icon: Activity },
+            {
+              id: "audit",
+              label: "Audit Log",
+              ...(auditLoaded ? { count: auditEvents.length } : {}),
+              icon: Activity,
+            },
           ] as const
         ).map((t) => {
           const Icon = t.icon;
@@ -680,11 +764,37 @@ export function SettingsClient({
       )}
 
       {tab === "audit" && (
-        <AuditLogPanel
-          initialEvents={initialEvents}
-          chamberNameById={chamberNameById}
-          actionLogRetentionDays={savedRetention.logDays}
-        />
+        auditLoading && !auditLoaded ? (
+          <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs animate-pulse">
+            <div className="flex items-center gap-2 text-sm font-medium text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin text-slate-400" />
+              Loading audit log entries…
+            </div>
+            <div className="space-y-2">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="h-9 w-full rounded-lg bg-slate-100" />
+              ))}
+            </div>
+          </div>
+        ) : auditError ? (
+          <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-sm text-red-800">
+            <p className="font-semibold">Failed to load audit log</p>
+            <p className="mt-1 text-red-700">{auditError}</p>
+            <button
+              type="button"
+              onClick={() => void loadAuditEvents()}
+              className="mt-3 inline-flex min-h-[36px] items-center rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-800"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <AuditLogPanel
+            initialEvents={auditEvents}
+            chamberNameById={chamberNameById}
+            actionLogRetentionDays={savedRetention.logDays}
+          />
+        )
       )}
     </div>
   );

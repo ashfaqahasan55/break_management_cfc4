@@ -1,18 +1,12 @@
+import { Suspense } from "react";
 import { createClient } from "@/lib/supabase/server";
 import { getDefaultShiftDate } from "@/lib/london-time";
 import { ReportsClient } from "@/components/ReportsClient";
+import { ReportsSkeleton } from "@/components/PageSkeletons";
 import type { HourlyRow } from "@/components/ReportsClient";
 import type { Chamber } from "@/lib/types";
 
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
-}
-
-export default async function ReportsPage() {
+async function ReportsContent() {
   const supabase = await createClient();
   const currentShiftDate = getDefaultShiftDate();
 
@@ -20,7 +14,7 @@ export default async function ReportsPage() {
     supabase
       .from("hourly_counts")
       .select(
-        "id, shift_id, chamber_id, hour_at, staff_group, counts, confirmed_counts, confirmed_by, confirmed_at"
+        "id, shift_id, chamber_id, hour_at, staff_group, counts, confirmed_counts, confirmed_by, confirmed_at, shift:shifts(shift_date)"
       )
       .order("hour_at", { ascending: false })
       .limit(200),
@@ -38,25 +32,6 @@ export default async function ReportsPage() {
     managerNameById[m.id] = m.display_name;
   }
 
-  // Resolve shift dates for hourly counts
-  const shiftIds = Array.from(
-    new Set(
-      (rawHourly ?? [])
-        .map((h) => h.shift_id as string | null)
-        .filter((id): id is string => Boolean(id))
-    )
-  );
-  const shiftDateById = new Map<string, string>();
-  for (const chunk of chunkArray(shiftIds, 100)) {
-    const { data: shiftRows } = await supabase
-      .from("shifts")
-      .select("id, shift_date")
-      .in("id", chunk);
-    for (const s of (shiftRows ?? []) as { id: string; shift_date: string }[]) {
-      shiftDateById.set(s.id, s.shift_date);
-    }
-  }
-
   const initialHourly: HourlyRow[] = (rawHourly ?? []).map((h) => {
     const counts = (h.counts ?? {}) as {
       picking?: number;
@@ -64,9 +39,13 @@ export default async function ReportsPage() {
       toilet?: number;
       total_present?: number;
     };
+    const shiftRel = h.shift as unknown as { shift_date: string } | { shift_date: string }[] | null;
+    const shiftDate = Array.isArray(shiftRel)
+      ? (shiftRel[0]?.shift_date ?? null)
+      : (shiftRel?.shift_date ?? null);
     return {
       id: h.id as string,
-      shift_date: shiftDateById.get(h.shift_id as string) ?? null,
+      shift_date: shiftDate,
       chamber_id: h.chamber_id as string,
       chamber_name: chamberNameById[h.chamber_id as string] ?? "Chamber",
       hour_at: h.hour_at as string,
@@ -90,5 +69,13 @@ export default async function ReportsPage() {
       currentShiftDate={currentShiftDate}
       initialHourly={initialHourly}
     />
+  );
+}
+
+export default function ReportsPage() {
+  return (
+    <Suspense fallback={<ReportsSkeleton />}>
+      <ReportsContent />
+    </Suspense>
   );
 }

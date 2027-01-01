@@ -1,9 +1,11 @@
+import { Suspense } from "react";
 import { createClient, getCachedUser } from "@/lib/supabase/server";
 import { getDefaultShiftDate } from "@/lib/london-time";
 import { ShiftSetupClient } from "@/components/ShiftSetupClient";
+import { SetupSkeleton } from "@/components/PageSkeletons";
 import type { Chamber, Employee } from "@/lib/types";
 
-export default async function ShiftSetupPage() {
+async function ShiftSetupContent() {
   const supabase = await createClient();
   const initialShiftDate = getDefaultShiftDate();
 
@@ -27,5 +29,13 @@ export default async function ShiftSetupPage() {
       currentUserId={user?.id ?? null}
       initialError={initialError}
     />
+  );
+}
+
+export default function ShiftSetupPage() {
+  return (
+    <Suspense fallback={<SetupSkeleton />}>
+      <ShiftSetupContent />
+    </Suspense>
   );
 }
