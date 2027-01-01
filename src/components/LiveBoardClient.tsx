@@ -22,6 +22,8 @@ import {
   Search,
   Volume2,
   VolumeX,
+  Wrench,
+  X,
   XCircle,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -179,6 +181,17 @@ const STATUS_BADGE: Record<LiveStatus, string> = {
   "Gone home": "bg-slate-200 text-slate-600",
 };
 
+const STATUS_ACCENT: Record<LiveStatus, { bar: string; dot: string; activeRing: string }> = {
+  Expected: { bar: "bg-sky-500", dot: "bg-sky-500", activeRing: "border-sky-600 ring-2 ring-sky-500/20" },
+  Late: { bar: "bg-red-500", dot: "bg-red-500", activeRing: "border-red-600 ring-2 ring-red-500/20" },
+  Picking: { bar: "bg-emerald-500", dot: "bg-emerald-500", activeRing: "border-emerald-600 ring-2 ring-emerald-500/20" },
+  "Break due": { bar: "bg-amber-500", dot: "bg-amber-500", activeRing: "border-amber-600 ring-2 ring-amber-500/20" },
+  "On break": { bar: "bg-indigo-500", dot: "bg-indigo-500", activeRing: "border-indigo-600 ring-2 ring-indigo-500/20" },
+  "Due back": { bar: "bg-rose-500", dot: "bg-rose-500", activeRing: "border-rose-600 ring-2 ring-rose-500/20" },
+  Toilet: { bar: "bg-cyan-500", dot: "bg-cyan-500", activeRing: "border-cyan-600 ring-2 ring-cyan-500/20" },
+  "Gone home": { bar: "bg-slate-400", dot: "bg-slate-400", activeRing: "border-slate-700 ring-2 ring-slate-500/20" },
+};
+
 export function LiveBoardClient({
   initialChambers,
   initialShiftDate,
@@ -225,6 +238,26 @@ export function LiveBoardClient({
   // Update Stations paste modal
   const [showStationModal, setShowStationModal] = useState(false);
   const [stationPasteText, setStationPasteText] = useState("");
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!toolsMenuOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+        setToolsMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setToolsMenuOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [toolsMenuOpen]);
 
   // Legacy Google Sheet bulk paste scan modal (toggleable in Settings)
   const [bulkPasteScanEnabled, setBulkPasteScanEnabled] = useState(initialBulkPasteScanEnabled);
@@ -705,6 +738,24 @@ export function LiveBoardClient({
 
   function handleSort(key: LiveSortKey, defaultDir: SortDirection = "asc") {
     setSort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
+  const activeFilterCount =
+    (statusFilter !== "all" ? 1 : 0) +
+    (groupFilter !== "all" ? 1 : 0) +
+    (slotFilter !== "all" ? 1 : 0) +
+    (search.trim() !== "" ? 1 : 0);
+
+  const activeSlotLabel =
+    slotFilter !== "all"
+      ? slotOptions.find((o) => o.value === slotFilter)?.label ?? slotFilter
+      : null;
+
+  function clearAllFilters() {
+    setStatusFilter("all");
+    setGroupFilter("all");
+    setSlotFilter("all");
+    setSearch("");
   }
 
   const filteredRows = useMemo(() => {
@@ -1907,61 +1958,161 @@ export function LiveBoardClient({
   const chamberTheme = getChamberTheme(selectedChamber?.name);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Live Floor Status</h1>
-          <p className="text-sm text-slate-600">
-            <span className="font-mono font-semibold text-slate-900">DD {shiftDate}</span> (starts
-            18:00 on <span className="font-mono">{getShiftStartDate(shiftDate)}</span>) ·{" "}
-            <strong>{mainRows.length}</strong> main ·{" "}
-            <strong className="text-indigo-700">{infillRows.length}</strong> infill ·{" "}
-            <strong>{rows.length}</strong> total
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Live Floor Status</h1>
+          <p className="mt-0.5 text-sm text-slate-600">
+            <span className="font-mono font-semibold text-slate-900">DD {shiftDate}</span>{" "}
+            <span className="text-slate-400">·</span> starts 18:00 on{" "}
+            <span className="font-mono">{getShiftStartDate(shiftDate)}</span>{" "}
+            <span className="text-slate-400">·</span>{" "}
+            <strong className="tabular-nums text-slate-900">{mainRows.length}</strong> main{" "}
+            <span className="text-slate-400">·</span>{" "}
+            <strong className="tabular-nums text-indigo-700">{infillRows.length}</strong> infill{" "}
+            <span className="text-slate-400">·</span>{" "}
+            <strong className="tabular-nums text-slate-900">{rows.length}</strong> total
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="date"
+            aria-label="Shift delivery date"
             value={shiftDate}
             onChange={(e) => setShiftDate(e.target.value)}
-            className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 shadow-xs transition-colors hover:border-slate-300"
           />
-          {bulkPasteScanEnabled && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setBulkScanResult(null);
-                  setShowBulkScanModal(true);
-                }}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+
+          <div className="relative" ref={toolsMenuRef}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={toolsMenuOpen}
+              onClick={() => setToolsMenuOpen((open) => !open)}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-xs transition-colors hover:border-slate-300 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+            >
+              <Wrench className="h-3.5 w-3.5 text-slate-500" />
+              <span>Actions</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 text-slate-400 transition-transform ${
+                  toolsMenuOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            {toolsMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Live board actions"
+                className="absolute right-0 z-20 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ring-1 ring-slate-900/5"
               >
-                <Barcode className="h-3.5 w-3.5" />
-                <span>Paste Scan</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCopySheetCopied(false);
-                  setShowCopySheetModal(true);
-                }}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copy for Sheet</span>
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowStationModal(true)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            <span>Update Stations</span>
-          </button>
+                <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Floor Updates
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setShowStationModal(true);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5 text-slate-500" />
+                  <span>Update Stations</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setShowIncomingAreaModal(true);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <Plus className="h-3.5 w-3.5 text-slate-500" />
+                  <span>Add from other area</span>
+                </button>
+
+                <div className="my-1 border-t border-slate-100" />
+                <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Logs
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setShowMovesModal(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <ArrowRightLeft className="h-3.5 w-3.5 text-slate-500" />
+                    <span>Chamber moves</span>
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold tabular-nums text-slate-600">
+                    {chamberMoves.filter((m) => !m.undone).length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setShowStationHistoryModal(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <History className="h-3.5 w-3.5 text-slate-500" />
+                    <span>Station log</span>
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold tabular-nums text-slate-600">
+                    {stationChanges.length}
+                  </span>
+                </button>
+
+                {bulkPasteScanEnabled && (
+                  <>
+                    <div className="my-1 border-t border-slate-100" />
+                    <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Google Sheet
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setToolsMenuOpen(false);
+                        setBulkScanResult(null);
+                        setShowBulkScanModal(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-50"
+                    >
+                      <Barcode className="h-3.5 w-3.5" />
+                      <span>Paste Scan</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setToolsMenuOpen(false);
+                        setCopySheetCopied(false);
+                        setShowCopySheetModal(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-50"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Copy for Sheet</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => loadData({ silent: false, forceShiftRpc: true })}
@@ -1973,9 +2124,9 @@ export function LiveBoardClient({
         </div>
       </div>
 
-      {/* Chamber switcher + tabs */}
+      {/* Chamber switcher + segmented view toggle */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {initialChambers.map((c) => {
             const cTheme = getChamberTheme(c.name);
             const active = c.id === selectedChamberId;
@@ -1984,7 +2135,7 @@ export function LiveBoardClient({
                 key={c.id}
                 type="button"
                 onClick={() => setSelectedChamberId(c.id)}
-                className={`min-h-[42px] rounded-xl border px-5 text-sm font-bold transition ${
+                className={`min-h-[40px] rounded-xl border px-4 text-sm font-bold transition ${
                   active ? cTheme.activeButton : cTheme.inactiveButton
                 }`}
               >
@@ -1994,48 +2145,36 @@ export function LiveBoardClient({
           })}
         </div>
 
-        <div className="flex gap-2">
+        <div
+          role="tablist"
+          aria-label="Dashboard view"
+          className="inline-flex rounded-xl border border-slate-200 bg-slate-100/90 p-1"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "live"}
             onClick={() => setTab("live")}
-            className={`min-h-[40px] rounded-lg px-4 text-sm font-semibold ${
-              tab === "live" ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+            className={`min-h-[34px] rounded-lg px-3.5 text-xs font-semibold transition ${
+              tab === "live"
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
             }`}
           >
             Live Board
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "hourly"}
             onClick={() => setTab("hourly")}
-            className={`min-h-[40px] rounded-lg px-4 text-sm font-semibold ${
-              tab === "hourly" ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+            className={`min-h-[34px] rounded-lg px-3.5 text-xs font-semibold transition ${
+              tab === "hourly"
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
             }`}
           >
             Hourly Headcount
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowIncomingAreaModal(true)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>From other area</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowMovesModal(true)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <ArrowRightLeft className="h-3.5 w-3.5" />
-            <span>Moves ({chamberMoves.filter((m) => !m.undone).length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowStationHistoryModal(true)}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <History className="h-3.5 w-3.5" />
-            <span>Station log ({stationChanges.length})</span>
           </button>
         </div>
       </div>
@@ -2125,21 +2264,39 @@ export function LiveBoardClient({
         <>
           {/* Active status counts (always sum to total) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            {(["Picking", "Break due", "On break", "Due back", "Toilet", "Gone home"] as LiveStatus[]).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStatusFilter((prev) => (prev === st ? "all" : st))}
-                className={`rounded-xl border p-3 text-left transition-colors ${
-                  statusFilter === st
-                    ? "border-slate-900 ring-2 ring-slate-900/15 bg-white shadow-xs"
-                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
-                }`}
-              >
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{st}</div>
-                <div className="mt-1 text-2xl font-bold leading-none tabular-nums text-slate-900">{allTally[st]}</div>
-              </button>
-            ))}
+            {(["Picking", "Break due", "On break", "Due back", "Toilet", "Gone home"] as LiveStatus[]).map((st) => {
+              const accent = STATUS_ACCENT[st];
+              const isActive = statusFilter === st;
+              const isDimmed = statusFilter !== "all" && !isActive;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => setStatusFilter((prev) => (prev === st ? "all" : st))}
+                  className={`relative overflow-hidden rounded-xl border p-3 text-left transition ${
+                    isActive
+                      ? `${accent.activeRing} bg-white shadow-xs`
+                      : `border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 ${
+                          isDimmed ? "opacity-60 hover:opacity-100" : ""
+                        }`
+                  }`}
+                >
+                  <span aria-hidden="true" className={`absolute inset-x-0 top-0 h-1 ${accent.bar}`} />
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${accent.dot}`} />
+                    <span>{st}</span>
+                  </div>
+                  <div
+                    className={`mt-1.5 text-2xl font-bold leading-none tabular-nums ${
+                      allTally[st] === 0 ? "text-slate-300" : "text-slate-900"
+                    }`}
+                  >
+                    {allTally[st]}
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
           {/* Break barcode scanner (scan OUT / BACK) */}
@@ -2148,7 +2305,7 @@ export function LiveBoardClient({
               e.preventDefault();
               handleBreakScan(scanInputRef.current?.value);
             }}
-            className={`flex flex-wrap items-center gap-2 rounded-2xl border p-3.5 shadow-sm ${chamberTheme.accentPanel}`}
+            className={`flex flex-wrap items-center gap-2 rounded-2xl border p-3 shadow-sm ${chamberTheme.accentPanel}`}
           >
             <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-600 pr-1">
               <Barcode className="h-4 w-4 text-slate-800" />
@@ -2166,7 +2323,7 @@ export function LiveBoardClient({
                   key={m.id}
                   type="button"
                   onClick={() => setScanMode(m.id)}
-                  className={`min-h-[34px] rounded-md px-3 text-xs font-semibold transition ${
+                  className={`min-h-[32px] rounded-md px-3 text-xs font-semibold transition ${
                     scanMode === m.id
                       ? "bg-slate-900 text-white shadow-xs"
                       : "text-slate-700 hover:bg-white/60"
@@ -2176,19 +2333,17 @@ export function LiveBoardClient({
                 </button>
               ))}
             </div>
-            <select
-              aria-label="Filter and lock break scanner to a specific slot"
-              value={slotFilter}
-              onChange={(e) => setSlotFilter(e.target.value)}
-              className="min-h-[46px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-900"
-            >
-              <option value="all">Any slot</option>
-              {slotOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
+            {activeSlotLabel && (
+              <button
+                type="button"
+                onClick={() => setSlotFilter("all")}
+                title="Scanner is locked to this slot — click to unlock"
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+              >
+                <span>Slot: {activeSlotLabel}</span>
+                <X className="h-3 w-3" />
+              </button>
+            )}
             <input
               ref={scanInputRef}
               type="text"
@@ -2203,19 +2358,19 @@ export function LiveBoardClient({
                 }
               }}
               placeholder="Scan badge or type username to start / end break…"
-              className={`flex-1 min-w-[220px] min-h-[46px] rounded-xl border-2 bg-white px-3.5 font-mono text-sm font-bold uppercase focus:outline-none focus:ring-4 ${chamberTheme.scannerBorder}`}
+              className={`flex-1 min-w-[220px] min-h-[42px] rounded-xl border-2 bg-white px-3.5 font-mono text-sm font-bold uppercase focus:outline-none focus:ring-4 ${chamberTheme.scannerBorder}`}
             />
             <button
               type="submit"
               disabled={saving}
-              className="min-h-[46px] rounded-xl bg-slate-900 px-5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              className="min-h-[42px] rounded-xl bg-slate-900 px-5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
               Scan
             </button>
             <button
               type="button"
               onClick={() => setSoundEnabled((v) => !v)}
-              className="inline-flex min-h-[46px] items-center justify-center rounded-xl border border-slate-300 bg-white px-3 text-slate-700 hover:bg-slate-50"
+              className="inline-flex min-h-[42px] items-center justify-center rounded-xl border border-slate-300 bg-white px-3 text-slate-700 hover:bg-slate-50"
               aria-label={soundEnabled ? "Mute sound" : "Enable sound"}
             >
               {soundEnabled ? <Volume2 className="h-4 w-4 text-emerald-600" /> : <VolumeX className="h-4 w-4 text-slate-400" />}
@@ -2223,7 +2378,7 @@ export function LiveBoardClient({
           </form>
 
           {/* Filters & bulk actions */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs">
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -2232,13 +2387,14 @@ export function LiveBoardClient({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Find username or station…"
-                  className="min-h-[38px] rounded-lg border border-slate-300 pl-9 pr-3 text-sm"
+                  className="min-h-[36px] rounded-lg border border-slate-200 bg-slate-50/50 pl-9 pr-3 text-xs font-medium text-slate-900 transition-colors focus:border-slate-400 focus:bg-white focus:outline-none"
                 />
               </div>
               <select
+                aria-label="Filter by break slot and lock scanner"
                 value={slotFilter}
                 onChange={(e) => setSlotFilter(e.target.value)}
-                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+                className="min-h-[36px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:border-slate-300"
               >
                 <option value="all">All break slots</option>
                 {slotOptions.map((o) => (
@@ -2248,9 +2404,10 @@ export function LiveBoardClient({
                 ))}
               </select>
               <select
+                aria-label="Filter by staff group"
                 value={groupFilter}
                 onChange={(e) => setGroupFilter(e.target.value as "all" | "main" | "infill")}
-                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+                className="min-h-[36px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:border-slate-300"
               >
                 <option value="all">All groups ({rows.length})</option>
                 <option value="main">Main only ({mainRows.length})</option>
@@ -2263,7 +2420,7 @@ export function LiveBoardClient({
                   const [k, d] = e.target.value.split(":") as [LiveSortKey, SortDirection];
                   setSort({ key: k, dir: d });
                 }}
-                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+                className="min-h-[36px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:border-slate-300"
               >
                 <option value="status:asc">Sort: Action needed first</option>
                 <option value="username:asc">Sort: Username (A–Z)</option>
@@ -2273,15 +2430,25 @@ export function LiveBoardClient({
                 <option value="b1:asc">Sort: 1st Break (earliest)</option>
                 <option value="b2:asc">Sort: 2nd Break (earliest)</option>
               </select>
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-200 hover:text-slate-900"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Clear filters ({activeFilterCount})</span>
+                </button>
+              )}
             </div>
 
-            {selectedIds.length > 0 && (
+            {selectedIds.length > 0 ? (
               <div className="flex gap-2">
                 <button
                   type="button"
                   disabled={saving}
                   onClick={() => runBulkAction("started")}
-                  className="min-h-[38px] rounded-lg bg-indigo-700 px-3 text-xs font-semibold text-white"
+                  className="min-h-[36px] rounded-lg bg-indigo-700 px-3 text-xs font-semibold text-white hover:bg-indigo-800"
                 >
                   Bulk Started ({selectedIds.length})
                 </button>
@@ -2289,11 +2456,15 @@ export function LiveBoardClient({
                   type="button"
                   disabled={saving}
                   onClick={() => runBulkAction("back")}
-                  className="min-h-[38px] rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white"
+                  className="min-h-[36px] rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800"
                 >
                   Bulk Back ({selectedIds.length})
                 </button>
               </div>
+            ) : (
+              <span className="hidden sm:inline text-[11px] font-medium tabular-nums text-slate-500 pr-1">
+                Showing {filteredRows.length} of {rows.length}
+              </span>
             )}
           </div>
 
@@ -2305,24 +2476,37 @@ export function LiveBoardClient({
                   <tr>
                     <th className="px-3 py-3 w-8" />
                     <SortableHeader label="Username" sortKey="username" sort={sort} onSort={handleSort} />
-                    <SortableHeader label="Station" sortKey="station" sort={sort} onSort={handleSort} />
-                    <SortableHeader label="Current station" sortKey="new_station" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="Station" sortKey="new_station" sort={sort} onSort={handleSort} />
                     <SortableHeader label="Status" sortKey="status" sort={sort} onSort={handleSort} />
                     <SortableHeader label="1st Break" sortKey="b1" sort={sort} onSort={handleSort} />
                     <SortableHeader label="2nd Break" sortKey="b2" sort={sort} onSort={handleSort} />
-                    <th className="px-3 py-3 text-right">One-tap actions</th>
+                    <th className="px-3 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
-                        No staff match this filter.
+                      <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
+                        <div>No staff match this filter.</div>
+                        {activeFilterCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={clearAllFilters}
+                            className="mt-3 inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            <span>Clear filters</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ) : (
-                    filteredRows.map((r) => (
-                      <tr key={r.member.id} className="hover:bg-slate-50">
+                    filteredRows.map((r) => {
+                      const movedStation =
+                        Boolean(r.member.new_station) &&
+                        r.member.new_station !== r.member.station;
+                      return (
+                      <tr key={r.member.id} className="hover:bg-slate-50/80">
                         <td className="px-3 py-2.5">
                           <input
                             type="checkbox"
@@ -2349,11 +2533,22 @@ export function LiveBoardClient({
                             )}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-xs text-slate-700">
-                          {r.member.station ?? "—"}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-xs font-semibold text-indigo-700">
-                          {r.member.new_station ?? "—"}
+                        <td className="px-3 py-2.5 font-mono text-xs">
+                          {movedStation ? (
+                            <div className="inline-flex flex-wrap items-center gap-1">
+                              <span className="text-slate-400 line-through">
+                                {r.member.station ?? "—"}
+                              </span>
+                              <span className="text-slate-400">→</span>
+                              <span className="font-semibold text-indigo-700">
+                                {r.member.new_station}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-700">
+                              {r.member.new_station ?? r.member.station ?? "—"}
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5">
                           {r.member.moved_to_area ? (
@@ -2457,7 +2652,8 @@ export function LiveBoardClient({
                           </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>

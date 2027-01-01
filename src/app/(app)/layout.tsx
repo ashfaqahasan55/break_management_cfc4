@@ -29,9 +29,14 @@ export default async function AuthenticatedAppLayout({
   ]);
 
   const managerName = manager?.display_name ?? user.email ?? "Manager";
+  const managerEmail = user.email ?? "";
 
   return (
-    <AppShell managerName={managerName} canManageSettings={Boolean(canManageSettings)}>
+    <AppShell
+      managerName={managerName}
+      managerEmail={managerEmail}
+      canManageSettings={Boolean(canManageSettings)}
+    >
       {children}
     </AppShell>
   );
