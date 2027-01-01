@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -8,6 +8,8 @@ import {
   BellOff,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Clock,
   Copy,
@@ -252,6 +254,9 @@ export function LiveBoardClient({
   const [customOutArea, setCustomOutArea] = useState("");
   const [chamberMoves, setChamberMoves] = useState<ChamberMoveRow[]>([]);
   const [showMovesModal, setShowMovesModal] = useState(false);
+  const [movesViewMode, setMovesViewMode] = useState<"grouped" | "timeline">("grouped");
+  const [showUndoneMoves, setShowUndoneMoves] = useState(false);
+  const [expandedMoveMembers, setExpandedMoveMembers] = useState<Set<string>>(new Set());
   const [stationChanges, setStationChanges] = useState<StationChangeRow[]>([]);
   const [showStationHistoryModal, setShowStationHistoryModal] = useState(false);
 
@@ -2987,6 +2992,9 @@ export function LiveBoardClient({
 
             {(() => {
               const activeMoves = chamberMoves.filter((m) => !m.undone);
+              const undoneCount = chamberMoves.length - activeMoves.length;
+              const visibleMoves = showUndoneMoves ? chamberMoves : activeMoves;
+              const uniquePeopleCount = new Set(activeMoves.map((m) => m.shift_member_id)).size;
               const sentOut = activeMoves.filter(
                 (m) => m.from_chamber_id === selectedChamberId
               ).length;
@@ -3000,25 +3008,318 @@ export function LiveBoardClient({
               const formatTo = (mv: ChamberMoveRow) =>
                 mv.to_area ?? chamberName(mv.to_chamber_id);
 
+              const toggleExpandedMember = (memberId: string) => {
+                setExpandedMoveMembers((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(memberId)) {
+                    next.delete(memberId);
+                  } else {
+                    next.add(memberId);
+                  }
+                  return next;
+                });
+              };
+
+              // Build grouped person journeys (ordered by most recent move first)
+              const groupedMap = new Map<
+                string,
+                {
+                  shift_member_id: string;
+                  username: string;
+                  display_name: string | null;
+                  legsDesc: ChamberMoveRow[];
+                }
+              >();
+              for (const mv of visibleMoves) {
+                const existing = groupedMap.get(mv.shift_member_id);
+                if (existing) {
+                  existing.legsDesc.push(mv);
+                } else {
+                  groupedMap.set(mv.shift_member_id, {
+                    shift_member_id: mv.shift_member_id,
+                    username: mv.username,
+                    display_name: mv.display_name,
+                    legsDesc: [mv],
+                  });
+                }
+              }
+
+              const groupedRows = Array.from(groupedMap.values())
+                .map((group) => {
+                  const legsAsc = [...group.legsDesc].sort((a, b) =>
+                    a.created_at.localeCompare(b.created_at)
+                  );
+                  const activeLegs = legsAsc.filter((m) => !m.undone);
+                  const pathLegs = activeLegs.length > 0 ? activeLegs : legsAsc;
+                  const journeyNodes: string[] = [];
+                  for (let i = 0; i < pathLegs.length; i++) {
+                    const leg = pathLegs[i];
+                    const fromLabel = formatFrom(leg);
+                    const toLabel = formatTo(leg);
+                    if (journeyNodes.length === 0) {
+                      journeyNodes.push(fromLabel);
+                    } else if (journeyNodes[journeyNodes.length - 1] !== fromLabel) {
+                      journeyNodes.push(fromLabel);
+                    }
+                    if (journeyNodes[journeyNodes.length - 1] !== toLabel) {
+                      journeyNodes.push(toLabel);
+                    }
+                  }
+                  const lastMove =
+                    activeLegs.length > 0
+                      ? activeLegs[activeLegs.length - 1]
+                      : legsAsc[legsAsc.length - 1];
+                  const firstActive = activeLegs[0] ?? null;
+
+                  let statusBadge: { label: string; className: string } | null = null;
+                  if (activeLegs.length === 0) {
+                    statusBadge = {
+                      label: "Undone",
+                      className: "bg-slate-200 text-slate-600",
+                    };
+                  } else if (lastMove.to_area) {
+                    statusBadge = {
+                      label: "Away",
+                      className: "bg-amber-100 text-amber-900",
+                    };
+                  } else if (
+                    activeLegs.length > 1 &&
+                    firstActive?.from_chamber_id &&
+                    lastMove.to_chamber_id === firstActive.from_chamber_id
+                  ) {
+                    statusBadge = {
+                      label: "Returned",
+                      className: "bg-slate-100 text-slate-600",
+                    };
+                  } else if (lastMove.to_chamber_id === selectedChamberId) {
+                    statusBadge = {
+                      label: `In ${chamberName(selectedChamberId)}`,
+                      className: "bg-emerald-100 text-emerald-900",
+                    };
+                  } else if (firstActive?.from_chamber_id === selectedChamberId) {
+                    statusBadge = {
+                      label: "Moved out",
+                      className: "bg-amber-50 text-amber-800",
+                    };
+                  }
+
+                  return {
+                    ...group,
+                    legsAsc,
+                    activeCount: activeLegs.length,
+                    journeyNodes,
+                    lastMoveAt: lastMove.created_at,
+                    statusBadge,
+                    allUndone: activeLegs.length === 0,
+                  };
+                })
+                .sort((a, b) => b.lastMoveAt.localeCompare(a.lastMoveAt));
+
               return (
                 <>
-                  <div className="mb-3 flex flex-wrap gap-2 text-xs font-semibold">
-                    <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-800">
-                      Total moves: {activeMoves.length}
-                    </span>
-                    <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-900">
-                      Sent from {chamberName(selectedChamberId)}: {sentOut}
-                    </span>
-                    <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-900">
-                      Moved into {chamberName(selectedChamberId)}: {receivedIn}
-                    </span>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-2 text-xs font-semibold">
+                      <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-800">
+                        People: {uniquePeopleCount}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-800">
+                        Total moves: {activeMoves.length}
+                      </span>
+                      <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-900">
+                        Sent from {chamberName(selectedChamberId)}: {sentOut}
+                      </span>
+                      <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-900">
+                        Moved into {chamberName(selectedChamberId)}: {receivedIn}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {undoneCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowUndoneMoves((prev) => !prev)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                            showUndoneMoves
+                              ? "border-slate-400 bg-slate-100 text-slate-800"
+                              : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                          }`}
+                        >
+                          {showUndoneMoves ? "Hide" : "Show"} undone ({undoneCount})
+                        </button>
+                      )}
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setMovesViewMode("grouped")}
+                          className={`rounded-md px-2.5 py-1 transition ${
+                            movesViewMode === "grouped"
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          By person
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMovesViewMode("timeline")}
+                          className={`rounded-md px-2.5 py-1 transition ${
+                            movesViewMode === "timeline"
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          Timeline
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">
-                    {chamberMoves.length === 0 ? (
+                    {visibleMoves.length === 0 ? (
                       <div className="p-8 text-center text-sm text-slate-500">
-                        No chamber moves recorded for tonight yet.
+                        {chamberMoves.length === 0
+                          ? "No chamber moves recorded for tonight yet."
+                          : "No active moves. Click \"Show undone\" to view undone transfers."}
                       </div>
+                    ) : movesViewMode === "grouped" ? (
+                      <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                        <thead className="sticky top-0 bg-slate-50 font-semibold uppercase text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">Staff</th>
+                            <th className="px-3 py-2">Journey</th>
+                            <th className="px-3 py-2 text-right">Last moved</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {groupedRows.map((row) => {
+                            const isExpanded = expandedMoveMembers.has(row.shift_member_id);
+                            return (
+                              <Fragment key={row.shift_member_id}>
+                                <tr
+                                  onClick={() => toggleExpandedMember(row.shift_member_id)}
+                                  className={`cursor-pointer transition hover:bg-slate-50 ${
+                                    row.allUndone ? "bg-slate-50 text-slate-400" : ""
+                                  }`}
+                                >
+                                  <td className="px-3 py-2.5 align-top">
+                                    <div className="flex items-start gap-1.5">
+                                      <span className="mt-0.5 text-slate-400">
+                                        {isExpanded ? (
+                                          <ChevronDown className="h-3.5 w-3.5" />
+                                        ) : (
+                                          <ChevronRight className="h-3.5 w-3.5" />
+                                        )}
+                                      </span>
+                                      <div>
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span
+                                            className={`font-mono font-bold ${
+                                              row.allUndone
+                                                ? "text-slate-500 line-through"
+                                                : "text-slate-900"
+                                            }`}
+                                          >
+                                            {row.username}
+                                          </span>
+                                          {row.display_name && (
+                                            <span
+                                              className={
+                                                row.allUndone
+                                                  ? "text-slate-400 line-through"
+                                                  : "text-slate-600"
+                                              }
+                                            >
+                                              {row.display_name}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                          {row.activeCount > 0 && (
+                                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                                              {row.activeCount}{" "}
+                                              {row.activeCount === 1 ? "move" : "moves"}
+                                            </span>
+                                          )}
+                                          {row.statusBadge && (
+                                            <span
+                                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${row.statusBadge.className}`}
+                                            >
+                                              {row.statusBadge.label}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 align-top">
+                                    <div
+                                      className={`flex flex-wrap items-center gap-1 font-medium ${
+                                        row.allUndone ? "line-through" : "text-slate-800"
+                                      }`}
+                                    >
+                                      {row.journeyNodes.map((node, idx) => (
+                                        <span key={`${row.shift_member_id}-${idx}`} className="inline-flex items-center gap-1">
+                                          {idx > 0 && (
+                                            <span className="text-slate-400">→</span>
+                                          )}
+                                          <span
+                                            className={
+                                              idx === row.journeyNodes.length - 1 && !row.allUndone
+                                                ? "font-semibold text-slate-900"
+                                                : ""
+                                            }
+                                          >
+                                            {node}
+                                          </span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right align-top font-mono text-slate-700">
+                                    {formatLondonTime(row.lastMoveAt)}
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr
+                                    key={`${row.shift_member_id}-legs`}
+                                    className="bg-slate-50/70"
+                                  >
+                                    <td colSpan={3} className="px-4 py-2 pl-9">
+                                      <div className="space-y-1.5">
+                                        {row.legsAsc.map((leg, idx) => (
+                                          <div
+                                            key={leg.id}
+                                            className={`flex items-center justify-between gap-2 text-xs ${
+                                              leg.undone ? "text-slate-400 line-through" : "text-slate-700"
+                                            }`}
+                                          >
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span className="w-4 font-mono text-[10px] text-slate-400">
+                                                {idx + 1}.
+                                              </span>
+                                              <span className="font-medium">{formatFrom(leg)}</span>
+                                              <span className="text-slate-400">→</span>
+                                              <span className="font-medium">{formatTo(leg)}</span>
+                                              {leg.undone && (
+                                                <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 no-underline">
+                                                  Undone
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span className="font-mono">
+                                              {formatLondonTime(leg.created_at)}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     ) : (
                       <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
                         <thead className="sticky top-0 bg-slate-50 font-semibold uppercase text-slate-600">
@@ -3030,8 +3331,11 @@ export function LiveBoardClient({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {chamberMoves.map((mv) => (
-                            <tr key={mv.id} className={mv.undone ? "bg-slate-50 text-slate-400 line-through" : ""}>
+                          {visibleMoves.map((mv) => (
+                            <tr
+                              key={mv.id}
+                              className={mv.undone ? "bg-slate-50 text-slate-400 line-through" : ""}
+                            >
                               <td className="px-3 py-2">
                                 <span className="font-mono font-bold text-slate-900">
                                   {mv.username}
