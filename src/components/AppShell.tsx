@@ -13,11 +13,14 @@ import {
   LogOut,
   Settings,
   ShieldCheck,
+  Snowflake,
+  Sun,
   UserRound,
   Users,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { LONDON_TIME_ZONE } from "@/lib/london-time";
+import { ChamberThemeProvider, useActiveChamber } from "./ChamberThemeProvider";
 import { OfflineBanner } from "./OfflineBanner";
 
 interface NavItem {
@@ -63,7 +66,20 @@ function formatLiveLondonClock(now: Date): { time: string; zone: string } {
   return { time: `${hour}:${minute}`, zone };
 }
 
-export function AppShell({
+export function AppShell(props: {
+  managerName: string;
+  managerEmail?: string;
+  canManageSettings?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <ChamberThemeProvider>
+      <AppShellInner {...props} />
+    </ChamberThemeProvider>
+  );
+}
+
+function AppShellInner({
   managerName,
   managerEmail = "",
   canManageSettings = false,
@@ -74,6 +90,7 @@ export function AppShell({
   canManageSettings?: boolean;
   children: React.ReactNode;
 }) {
+  const { chamberName, theme: chamberTheme } = useActiveChamber();
   const visibleNavItems = NAV_ITEMS.filter(
     (item) => item.href !== "/settings" || canManageSettings
   );
@@ -164,18 +181,14 @@ export function AppShell({
           }}
           className={`relative inline-flex shrink-0 items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 ${
             compact ? "min-h-[34px] px-2.5 py-1.5" : "min-h-[36px] px-3 py-1.5"
-          } ${
-            isActive
-              ? "bg-slate-100 text-slate-900"
-              : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-          }`}
+          } ${isActive ? chamberTheme.navActive : chamberTheme.navInactive}`}
         >
-          <Icon className={`h-3.5 w-3.5 ${isActive ? "text-slate-900" : "text-slate-400"}`} />
+          <Icon className={`h-3.5 w-3.5 ${isActive ? chamberTheme.navActiveIcon : "text-slate-400"}`} />
           <span>{item.label}</span>
           {isActive && (
             <span
               aria-hidden="true"
-              className="absolute inset-x-2 -bottom-[11px] hidden h-0.5 rounded-full bg-slate-900 lg:block"
+              className={`absolute inset-x-2 -bottom-[11px] hidden h-0.5 rounded-full lg:block transition-colors ${chamberTheme.navIndicator}`}
             />
           )}
         </Link>
@@ -184,9 +197,18 @@ export function AppShell({
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className={`min-h-screen flex flex-col transition-colors duration-200 ${chamberTheme.pageBg}`}>
       <OfflineBanner />
-      <header className="no-print sticky top-0 z-30 border-b border-slate-200/90 bg-white/95 backdrop-blur-sm shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <header
+        className={`no-print sticky top-0 z-30 border-b shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors duration-200 ${chamberTheme.headerSurface}`}
+      >
+        {/* Unmistakable top chamber color strip */}
+        {(chamberTheme.isChill || chamberTheme.isAmbient) && (
+          <div
+            aria-hidden="true"
+            className={`h-1 w-full transition-colors duration-200 ${chamberTheme.headerStrip}`}
+          />
+        )}
         {isPending && (
           <div className="absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-slate-100">
             <div className="h-full w-1/2 bg-slate-900 animate-nav-progress will-change-transform" />
@@ -198,8 +220,22 @@ export function AppShell({
               href="/live"
               className="flex shrink-0 items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
             >
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold tracking-tight text-white shadow-xs">
-                BP
+              <div
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-bold tracking-tight text-white shadow-xs transition-colors duration-200 ${
+                  chamberTheme.isChill
+                    ? "bg-sky-600"
+                    : chamberTheme.isAmbient
+                      ? "bg-orange-500"
+                      : "bg-slate-900"
+                }`}
+              >
+                {chamberTheme.isChill ? (
+                  <Snowflake className="h-4 w-4" />
+                ) : chamberTheme.isAmbient ? (
+                  <Sun className="h-4 w-4" />
+                ) : (
+                  "BP"
+                )}
               </div>
               <div className="min-w-0">
                 <div className="truncate text-sm font-bold leading-tight text-slate-900">
@@ -216,7 +252,21 @@ export function AppShell({
             </nav>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {chamberName && (chamberTheme.isChill || chamberTheme.isAmbient) && (
+              <div
+                aria-label={`Active chamber: ${chamberName}`}
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide shadow-xs ${chamberTheme.badge}`}
+              >
+                {chamberTheme.isChill ? (
+                  <Snowflake className="h-3.5 w-3.5" />
+                ) : (
+                  <Sun className="h-3.5 w-3.5" />
+                )}
+                <span>{chamberName}</span>
+              </div>
+            )}
+
             {clock && (
               <div
                 title="Current London time (Europe/London)"

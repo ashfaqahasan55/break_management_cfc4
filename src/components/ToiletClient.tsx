@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase/client";
 import { formatLondonTime } from "@/lib/london-time";
 import { getChamberTheme } from "@/lib/chamber-theme";
 import { playScanTone } from "@/lib/sound";
+import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import type { Chamber, Shift, ShiftMemberWithEmployee } from "@/lib/types";
 
 interface OpenVisitRow {
@@ -304,6 +305,7 @@ export function ToiletClient({
 
   const activeChamber = initialChambers.find((c) => c.id === selectedChamberId);
   const theme = getChamberTheme(activeChamber?.name);
+  useSyncChamberTheme(activeChamber?.name);
 
   return (
     <div className="space-y-6">

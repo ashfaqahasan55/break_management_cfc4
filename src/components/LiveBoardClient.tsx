@@ -15,6 +15,7 @@ import {
   Copy,
   History,
   LogOut,
+  MoreVertical,
   Play,
   Plus,
   RefreshCw,
@@ -39,6 +40,7 @@ import {
   type SortState,
 } from "@/lib/sort-utils";
 import { SortableHeader } from "./SortableHeader";
+import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import {
   ALL_LIVE_STATUSES,
   computeLiveStatus,
@@ -206,6 +208,10 @@ export function LiveBoardClient({
   const [selectedChamberId, setSelectedChamberId] = useState(initialChambers[0]?.id ?? "");
   const [tab, setTab] = useState<"live" | "hourly">("live");
 
+  const activeChamberName =
+    initialChambers.find((c) => c.id === selectedChamberId)?.name ?? null;
+  useSyncChamberTheme(activeChamberName);
+
   const [shift, setShift] = useState<Shift | null>(null);
   const [members, setMembers] = useState<ExtendedShiftMember[]>([]);
   const [assignments, setAssignments] = useState<LiveAssignmentRow[]>([]);
@@ -240,6 +246,38 @@ export function LiveBoardClient({
   const [stationPasteText, setStationPasteText] = useState("");
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [openRowMenu, setOpenRowMenu] = useState<{
+    memberId: string;
+    top: number;
+    left: number;
+    openUp: boolean;
+  } | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openRowMenu) return;
+    function onPointerDown(e: MouseEvent) {
+      if (rowMenuRef.current && !rowMenuRef.current.contains(e.target as Node)) {
+        setOpenRowMenu(null);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpenRowMenu(null);
+    }
+    function onViewportChange() {
+      setOpenRowMenu(null);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onViewportChange);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onViewportChange, true);
+      window.removeEventListener("resize", onViewportChange);
+    };
+  }, [openRowMenu]);
 
   useEffect(() => {
     if (!toolsMenuOpen) return;
@@ -2603,16 +2641,6 @@ export function LiveBoardClient({
                                 {r.status === "Break due" ? "Still picking" : "Still out"}
                               </button>
                             )}
-                            {r.isInfill && !r.secondBreak && !r.member.gone_at && (
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={() => handleGrantInfillOvertime(r.member)}
-                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 text-xs font-semibold text-indigo-900 hover:bg-indigo-100"
-                              >
-                                <Clock className="h-3 w-3" /> OT 06:00 (+20m)
-                              </button>
-                            )}
                             {r.member.moved_to_area ? (
                               <button
                                 type="button"
@@ -2622,24 +2650,7 @@ export function LiveBoardClient({
                               >
                                 <RotateCcw className="h-3 w-3" /> Return to Pick
                               </button>
-                            ) : !r.member.gone_at ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => setTransferMember(r.member)}
-                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700"
-                                >
-                                  <ArrowRightLeft className="h-3 w-3" /> Move
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => runAction(r.member, "gone_home")}
-                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700"
-                                >
-                                  <LogOut className="h-3 w-3" /> Gone
-                                </button>
-                              </>
-                            ) : (
+                            ) : r.member.gone_at ? (
                               <button
                                 type="button"
                                 disabled={saving}
@@ -2647,6 +2658,43 @@ export function LiveBoardClient({
                                 className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                               >
                                 Undo gone
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-haspopup="menu"
+                                aria-expanded={openRowMenu?.memberId === r.member.id}
+                                aria-label={`More actions for ${r.member.employee.username}`}
+                                onClick={(e) => {
+                                  if (openRowMenu?.memberId === r.member.id) {
+                                    setOpenRowMenu(null);
+                                    return;
+                                  }
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const menuWidth = 192;
+                                  const estimatedHeight = r.isInfill && !r.secondBreak ? 148 : 104;
+                                  const openUp =
+                                    window.innerHeight - rect.bottom < estimatedHeight + 16 &&
+                                    rect.top > estimatedHeight + 16;
+                                  const left = Math.max(
+                                    8,
+                                    Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8)
+                                  );
+                                  const top = openUp ? rect.top - 6 : rect.bottom + 6;
+                                  setOpenRowMenu({
+                                    memberId: r.member.id,
+                                    top,
+                                    left,
+                                    openUp,
+                                  });
+                                }}
+                                className={`inline-flex h-[34px] w-[34px] items-center justify-center rounded-lg border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 ${
+                                  openRowMenu?.memberId === r.member.id
+                                    ? "border-slate-400 bg-slate-100 text-slate-900"
+                                    : "border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-800"
+                                }`}
+                              >
+                                <MoreVertical className="h-4 w-4" />
                               </button>
                             )}
                           </div>
@@ -2659,6 +2707,71 @@ export function LiveBoardClient({
               </table>
             </div>
           </div>
+
+          {openRowMenu && (() => {
+            const activeRow = rows.find((item) => item.member.id === openRowMenu.memberId);
+            if (!activeRow || activeRow.member.gone_at || activeRow.member.moved_to_area) {
+              return null;
+            }
+            return (
+              <div
+                ref={rowMenuRef}
+                role="menu"
+                aria-label={`Actions for ${activeRow.member.employee.username}`}
+                style={{
+                  top: openRowMenu.top,
+                  left: openRowMenu.left,
+                  transform: openRowMenu.openUp ? "translateY(-100%)" : undefined,
+                }}
+                className="fixed z-50 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ring-1 ring-slate-900/5"
+              >
+                <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 font-mono">
+                  {activeRow.member.employee.username}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenRowMenu(null);
+                    setTransferMember(activeRow.member);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <ArrowRightLeft className="h-3.5 w-3.5 text-slate-500" />
+                  <span>Move chamber / area</span>
+                </button>
+                {activeRow.isInfill && !activeRow.secondBreak && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={saving}
+                    onClick={() => {
+                      setOpenRowMenu(null);
+                      handleGrantInfillOvertime(activeRow.member);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-50 disabled:opacity-50"
+                  >
+                    <Clock className="h-3.5 w-3.5" />
+                    <span>OT 06:00 (+20m)</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={saving}
+                  onClick={() => {
+                    setOpenRowMenu(null);
+                    runAction(activeRow.member, "gone_home");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Mark gone home</span>
+                </button>
+              </div>
+            );
+          })()}
         </>
       ) : (
         /* HOURLY HEADCOUNT TAB */

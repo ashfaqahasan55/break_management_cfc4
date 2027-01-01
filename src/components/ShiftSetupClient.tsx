@@ -41,6 +41,7 @@ import {
   type SortState,
 } from "@/lib/sort-utils";
 import { SortableHeader } from "./SortableHeader";
+import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import type {
   Chamber,
   Employee,
@@ -65,6 +66,23 @@ function makeRequestId(prefix: string): string {
     return `${prefix}:${crypto.randomUUID()}`;
   }
   return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function buildStationCode(
+  rawInput: string,
+  isChill: boolean,
+  aisle: "01" | "02"
+): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  if (upper.startsWith("AZ") || upper.startsWith("CZ")) {
+    return upper;
+  }
+  const prefix = isChill ? "CZ" : "AZ";
+  const effectiveAisle = isChill ? "01" : aisle;
+  const padded = /^\d+$/.test(trimmed) ? trimmed.padStart(2, "0") : upper;
+  return `${prefix}${effectiveAisle}B${padded}`;
 }
 
 export function ShiftSetupClient({
@@ -115,7 +133,7 @@ export function ShiftSetupClient({
   // Manual entry state
   const [manualUsername, setManualUsername] = useState("");
   const [manualDisplayName, setManualDisplayName] = useState("");
-  const [manualStation, setManualStation] = useState("");
+  const [manualStationNum, setManualStationNum] = useState("");
 
   // Roster filters
   const [rosterSearch, setRosterSearch] = useState("");
@@ -133,6 +151,7 @@ export function ShiftSetupClient({
     () => initialChambers.find((c) => c.id === selectedChamberId) ?? null,
     [initialChambers, selectedChamberId]
   );
+  useSyncChamberTheme(selectedChamber?.name);
 
   // Lock 8PM and 10PM default entry to Expected per docs/SPEC.md
   useEffect(() => {
@@ -471,7 +490,7 @@ export function ShiftSetupClient({
           setStatusBanner(msg);
           setManualUsername("");
           setManualDisplayName("");
-          setManualStation("");
+          setManualStationNum("");
         }
       } else if (res.status === "duplicate") {
         const msg = res.message ?? `${cleaned} is already on this shift.`;
@@ -519,14 +538,15 @@ export function ShiftSetupClient({
     }
   }, [isChillSelected]);
 
-  const computedScanStation = useMemo(() => {
-    const rawNum = scanStationNum.trim();
-    if (!rawNum) return null;
-    const prefix = isChillSelected ? "CZ" : "AZ";
-    const aisle = isChillSelected ? "01" : scanAisle;
-    const padded = /^\d+$/.test(rawNum) ? rawNum.padStart(2, "0") : rawNum.toUpperCase();
-    return `${prefix}${aisle}B${padded}`;
-  }, [scanStationNum, isChillSelected, scanAisle]);
+  const computedScanStation = useMemo(
+    () => buildStationCode(scanStationNum, isChillSelected, scanAisle),
+    [scanStationNum, isChillSelected, scanAisle]
+  );
+
+  const computedManualStation = useMemo(
+    () => buildStationCode(manualStationNum, isChillSelected, scanAisle),
+    [manualStationNum, isChillSelected, scanAisle]
+  );
 
   async function handleScanSubmit(rawInput?: string) {
     // Read directly from the DOM input as well as React state so fast USB
@@ -568,7 +588,7 @@ export function ShiftSetupClient({
     await submitSingleMember({
       username: manualUsername,
       displayName: manualDisplayName,
-      station: manualStation,
+      station: computedManualStation,
       source: "manual",
     });
   }
@@ -1564,55 +1584,85 @@ on conflict do nothing;`}
 
         {/* MANUAL MODE */}
         {entryMode === "manual" && (
-          <form onSubmit={handleManualSubmit} className="mt-5 flex flex-wrap items-end gap-3">
-            <div className="min-w-[180px] flex-1">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Username
+          <form onSubmit={handleManualSubmit} className="mt-5 space-y-3">
+            <div className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <div>
+                <span className="mb-1 block text-[11px] font-semibold text-slate-600">
+                  Aisle ({isChillSelected ? "Chill" : "Ambient"})
+                </span>
+                {isChillSelected ? (
+                  <div className="flex min-h-[42px] items-center rounded-lg border border-slate-200 bg-slate-100 px-3 font-mono text-sm font-bold text-slate-700">
+                    01 (CZ)
+                  </div>
+                ) : (
+                  <select
+                    value={scanAisle}
+                    onChange={(e) => setScanAisle(e.target.value as "01" | "02")}
+                    className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-900"
+                  >
+                    <option value="02">02 (AZ — usually)</option>
+                    <option value="01">01 (AZ)</option>
+                  </select>
+                )}
+              </div>
+
+              <label className="w-36">
+                <span className="mb-1 block text-[11px] font-semibold text-slate-600">
+                  Station #
+                </span>
+                <input
+                  type="text"
+                  value={manualStationNum}
+                  onChange={(e) => setManualStationNum(e.target.value)}
+                  placeholder="e.g. 04"
+                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold uppercase focus:border-slate-900 focus:outline-none"
+                />
               </label>
-              <input
-                type="text"
-                required
-                value={manualUsername}
-                onChange={(e) => setManualUsername(e.target.value.toUpperCase())}
-                placeholder="TEST001"
-                className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 font-mono text-sm uppercase focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
+
+              <div className="flex min-h-[42px] items-center">
+                <span className="rounded-lg bg-indigo-100 px-2.5 py-1.5 font-mono text-xs font-bold text-indigo-900">
+                  {computedManualStation ?? "No station set"}
+                </span>
+              </div>
             </div>
 
-            <div className="min-w-[160px] flex-1">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Station (optional)
-              </label>
-              <input
-                type="text"
-                value={manualStation}
-                onChange={(e) => setManualStation(e.target.value.toUpperCase())}
-                placeholder="ST01 or ST02"
-                className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 font-mono text-sm uppercase focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
-            </div>
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="min-w-[180px] flex-1">
+                <label className="mb-1 block text-xs font-semibold text-slate-600">
+                  Username
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={manualUsername}
+                  onChange={(e) => setManualUsername(e.target.value.toUpperCase())}
+                  placeholder="TEST001"
+                  className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 font-mono text-sm uppercase focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              </div>
 
-            <div className="min-w-[180px] flex-1">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Display name (optional)
-              </label>
-              <input
-                type="text"
-                value={manualDisplayName}
-                onChange={(e) => setManualDisplayName(e.target.value)}
-                placeholder="Fictional Picker"
-                className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 text-sm focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
-            </div>
+              <div className="min-w-[180px] flex-1">
+                <label className="mb-1 block text-xs font-semibold text-slate-600">
+                  Display name (optional)
+                </label>
+                <input
+                  type="text"
+                  value={manualDisplayName}
+                  onChange={(e) => setManualDisplayName(e.target.value)}
+                  placeholder="Fictional Picker"
+                  className="w-full min-h-[46px] rounded-lg border border-slate-300 px-3 text-sm focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex min-h-[46px] items-center gap-2 rounded-lg bg-slate-900 px-5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              <UserPlus className="h-4 w-4" />
-              <span>{saving ? "Adding…" : "Add to shift"}</span>
-            </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex min-h-[46px] items-center gap-2 rounded-lg bg-slate-900 px-5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <UserPlus className="h-4 w-4" />
+                <span>{saving ? "Adding…" : "Add to shift"}</span>
+              </button>
+            </div>
           </form>
         )}
       </section>

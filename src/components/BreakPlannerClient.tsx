@@ -35,6 +35,7 @@ import { getChamberTheme } from "@/lib/chamber-theme";
 import { compareStrings } from "@/lib/sort-utils";
 import { BreakHistoryPanel } from "./BreakHistoryPanel";
 import { StaffBreakHistoryModal } from "./StaffBreakHistoryModal";
+import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import {
   allocateBreaks,
   computeHalfBalance,
@@ -299,6 +300,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     () => initialChambers.find((c) => c.id === selectedChamberId) ?? null,
     [initialChambers, selectedChamberId]
   );
+  useSyncChamberTheme(selectedChamber?.name);
 
   const shiftRef = useRef<Shift | null>(null);
   const ensuredSlotsKeyRef = useRef<string | null>(null);
