@@ -3,6 +3,8 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, Settings, XCircle } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { ManagersAdminPanel, type AdminManagerRow } from "./ManagersAdminPanel";
+import type { Chamber } from "@/lib/types";
 
 interface SettingRow {
   id: string;
@@ -10,7 +12,15 @@ interface SettingRow {
   value: unknown;
 }
 
-export function SettingsClient({ initialSettings }: { initialSettings: SettingRow[] }) {
+export function SettingsClient({
+  initialSettings,
+  chambers = [],
+  initialManagers = [],
+}: {
+  initialSettings: SettingRow[];
+  chambers?: Chamber[];
+  initialManagers?: AdminManagerRow[];
+}) {
   const supabase = useMemo(() => createClient(), []);
   const map = useMemo(() => {
     const m = new Map<string, unknown>();
@@ -337,6 +347,9 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
           Save retention periods
         </button>
       </section>
+
+      {/* Managers & Permissions (Admin only) */}
+      <ManagersAdminPanel chambers={chambers} initialManagers={initialManagers} />
     </div>
   );
 }

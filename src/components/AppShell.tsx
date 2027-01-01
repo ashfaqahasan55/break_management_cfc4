@@ -26,11 +26,16 @@ const NAV_ITEMS: NavItem[] = [
 
 export function AppShell({
   managerName,
+  canManageSettings = false,
   children,
 }: {
   managerName: string;
+  canManageSettings?: boolean;
   children: React.ReactNode;
 }) {
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => item.href !== "/settings" || canManageSettings
+  );
   const pathname = usePathname();
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -90,7 +95,7 @@ export function AppShell({
           aria-label="Primary"
           className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-4 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const currentHref = pendingHref ?? pathname;
             const isActive = currentHref === item.href || currentHref.startsWith(`${item.href}/`);

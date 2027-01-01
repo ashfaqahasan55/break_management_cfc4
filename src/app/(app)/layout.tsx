@@ -19,13 +19,20 @@ export default async function AuthenticatedAppLayout({
     redirect("/login");
   }
 
-  const { data: manager } = await supabase
-    .from("managers")
-    .select("display_name")
-    .eq("auth_user_id", user.id)
-    .maybeSingle();
+  const [{ data: manager }, { data: canManageSettings }] = await Promise.all([
+    supabase
+      .from("managers")
+      .select("display_name")
+      .eq("auth_user_id", user.id)
+      .maybeSingle(),
+    supabase.rpc("has_any_chamber_permission", { p_permission: "manage_settings" }),
+  ]);
 
   const managerName = manager?.display_name ?? user.email ?? "Manager";
 
-  return <AppShell managerName={managerName}>{children}</AppShell>;
+  return (
+    <AppShell managerName={managerName} canManageSettings={Boolean(canManageSettings)}>
+      {children}
+    </AppShell>
+  );
 }
