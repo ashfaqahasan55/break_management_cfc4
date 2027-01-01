@@ -119,14 +119,14 @@ export function SettingsClient({ initialSettings }: { initialSettings: SettingRo
         </button>
       </section>
 
-      {/* Legacy Google Sheet bulk paste scan toggle */}
+      {/* Legacy Google Sheet sync toggle */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-bold text-slate-900">Legacy sheet bulk paste scan</h2>
+          <h2 className="text-base font-bold text-slate-900">Legacy Google Sheet sync (paste &amp; copy)</h2>
           <p className="text-xs text-slate-600">
-            Shows the &ldquo;Paste Scan&rdquo; button on the Live Board so you can copy usernames
-            from your legacy Google Sheet and scan them out or back in bulk. Turn off once the
-            sheet is retired.
+            Shows the &ldquo;Paste Scan&rdquo; and &ldquo;Copy for Sheet&rdquo; buttons on the Live
+            Board so you can paste usernames from your legacy Google Sheet or copy scanned staff
+            back out to paste into it. Turn off once the sheet is retired.
           </p>
         </div>
         <button

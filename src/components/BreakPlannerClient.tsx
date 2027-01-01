@@ -9,6 +9,7 @@ import {
   ArrowUpDown,
   CheckCircle2,
   Clock,
+  History,
   Printer,
   QrCode,
   RefreshCw,
@@ -31,6 +32,9 @@ import {
   getShiftStartDate,
 } from "@/lib/london-time";
 import { getChamberTheme } from "@/lib/chamber-theme";
+import { compareStrings } from "@/lib/sort-utils";
+import { BreakHistoryPanel } from "./BreakHistoryPanel";
+import { StaffBreakHistoryModal } from "./StaffBreakHistoryModal";
 import {
   allocateBreaks,
   computeHalfBalance,
@@ -178,9 +182,13 @@ function SearchableStaffSelect({
 export function BreakPlannerClient({
   initialChambers,
   initialShiftDate,
+  initialTab = "plan",
+  initialStaffFilter = "",
 }: {
   initialChambers: Chamber[];
   initialShiftDate: string;
+  initialTab?: "plan" | "rules" | "history";
+  initialStaffFilter?: string;
 }) {
   const supabase = useMemo(() => createClient(), []);
   const [shiftDate, setShiftDate] = useState(initialShiftDate);
@@ -205,7 +213,9 @@ export function BreakPlannerClient({
   const [selectedSwapIds, setSelectedSwapIds] = useState<string[]>([]);
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [editingSlotTime, setEditingSlotTime] = useState("");
-  const [activeTab, setActiveTab] = useState<"plan" | "rules">("plan");
+  const [activeTab, setActiveTab] = useState<"plan" | "rules" | "history">(initialTab);
+  const [historyStaffFilter] = useState(initialStaffFilter);
+  const [historyModalMember, setHistoryModalMember] = useState<ShiftMemberWithEmployee | null>(null);
 type QuickPrefValue = SlotPosition | "early" | "late" | null;
 
 function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): boolean {
@@ -666,20 +676,13 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
 
     if (sortBy === "default") return filtered;
 
-    const compareStation = (aVal: string | null | undefined, bVal: string | null | undefined, desc = false) => {
-      const a = (aVal ?? "").trim();
-      const b = (bVal ?? "").trim();
-      if (!a && !b) return 0;
-      if (!a) return 1;
-      if (!b) return -1;
-      const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-      return desc ? -cmp : cmp;
-    };
+    const compareStation = (aVal: string | null | undefined, bVal: string | null | undefined, desc = false) =>
+      compareStrings(aVal, bVal, desc ? "desc" : "asc");
 
     const tieBreak = (a: ShiftMemberWithEmployee, b: ShiftMemberWithEmployee) => {
       const st = compareStation(a.new_station ?? a.station, b.new_station ?? b.station);
       if (st !== 0) return st;
-      return a.employee.username.localeCompare(b.employee.username);
+      return compareStrings(a.employee.username, b.employee.username);
     };
 
     return [...filtered].sort((a, b) => {
@@ -704,10 +707,10 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       if (sortBy === "station_desc") return compareStation(a.station, b.station, true) || tieBreak(a, b);
       if (sortBy === "new_station_asc") return compareStation(a.new_station, b.new_station) || tieBreak(a, b);
       if (sortBy === "new_station_desc") return compareStation(a.new_station, b.new_station, true) || tieBreak(a, b);
-      if (sortBy === "username_asc") return a.employee.username.localeCompare(b.employee.username);
-      if (sortBy === "username_desc") return b.employee.username.localeCompare(a.employee.username);
+      if (sortBy === "username_asc") return compareStrings(a.employee.username, b.employee.username, "asc");
+      if (sortBy === "username_desc") return compareStrings(a.employee.username, b.employee.username, "desc");
       if (sortBy === "shift_asc") {
-        const sCmp = a.shift_type.localeCompare(b.shift_type);
+        const sCmp = compareStrings(a.shift_type, b.shift_type, "asc");
         return sCmp !== 0 ? sCmp : tieBreak(a, b);
       }
       return 0;
@@ -1896,6 +1899,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           >
             Preferences &amp; Groups
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("history")}
+            className={`min-h-[42px] rounded-lg px-4 text-sm font-semibold ${
+              activeTab === "history" ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700"
+            }`}
+          >
+            Break History
+          </button>
         </div>
       </div>
 
@@ -1914,6 +1926,8 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       )}
 
       {/* Slot Balance Strip */}
+      {activeTab !== "history" && (
+      <>
       <div className="print:hidden grid gap-4 lg:grid-cols-2">
         {([
           { label: "1st Break Half", breakNo: 1 as const, stats: displayFirstBalance, labels: firstLabels },
@@ -2066,8 +2080,17 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           </ul>
         </div>
       )}
+      </>
+      )}
 
-      {activeTab === "plan" ? (
+      {activeTab === "history" ? (
+        <BreakHistoryPanel
+          chambers={initialChambers}
+          selectedChamberId={selectedChamberId}
+          currentShiftDate={shiftDate}
+          initialStaffFilter={historyStaffFilter}
+        />
+      ) : activeTab === "plan" ? (
         <>
           {/* Action bar (manual station-by-station mode by default) */}
           <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -2538,9 +2561,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                             />
                           </td>
                           <td className="px-4 py-2.5">
-                            <div className="font-mono font-bold text-slate-900">
-                              {m.employee.username}
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setHistoryModalMember(m)}
+                              title={`View last 1 month break history for ${m.employee.username}`}
+                              className="inline-flex items-center gap-1.5 font-mono font-bold text-slate-900 hover:text-indigo-700 hover:underline"
+                            >
+                              <span>{m.employee.username}</span>
+                              <History className="h-3 w-3 text-slate-400" />
+                            </button>
                             {(sameChamberFriendHints.get(m.employee_id) ?? []).map((hint) => (
                               <div
                                 key={hint.groupName}
@@ -3371,6 +3400,18 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
             )}
           </div>
         </div>
+      )}
+
+      {historyModalMember && (
+        <StaffBreakHistoryModal
+          employeeId={historyModalMember.employee_id}
+          username={historyModalMember.employee.username}
+          displayName={historyModalMember.employee.display_name}
+          chambers={initialChambers}
+          currentShiftDate={shiftDate}
+          defaultChamberId={selectedChamberId}
+          onClose={() => setHistoryModalMember(null)}
+        />
       )}
     </div>
   );

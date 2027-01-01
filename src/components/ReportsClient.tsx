@@ -4,6 +4,25 @@ import { useMemo, useState } from "react";
 import { BarChart3, CheckCircle2, Trash2, XCircle } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { formatLondonTime } from "@/lib/london-time";
+import {
+  compareNumbers,
+  compareStrings,
+  compareTimestamps,
+  toggleSort,
+  type SortDirection,
+  type SortState,
+} from "@/lib/sort-utils";
+import { SortableHeader } from "./SortableHeader";
+
+type EventSortKey = "time" | "type" | "reason";
+type HourlySortKey =
+  | "hour"
+  | "group"
+  | "picking"
+  | "on_break"
+  | "toilet"
+  | "total_present"
+  | "status";
 
 interface EventRow {
   id: string;
@@ -31,18 +50,85 @@ export function ReportsClient({
   const supabase = useMemo(() => createClient(), []);
   const [tab, setTab] = useState<"log" | "hourly" | "retention">("log");
   const [search, setSearch] = useState("");
+  const [eventSort, setEventSort] = useState<SortState<EventSortKey>>({
+    key: "time",
+    dir: "desc",
+  });
+  const [hourlySort, setHourlySort] = useState<SortState<HourlySortKey>>({
+    key: "hour",
+    dir: "desc",
+  });
   const [purging, setPurging] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
+  function handleEventSort(key: EventSortKey, defaultDir: SortDirection = "asc") {
+    setEventSort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
+  function handleHourlySort(key: HourlySortKey, defaultDir: SortDirection = "asc") {
+    setHourlySort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
   const filteredEvents = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return initialEvents;
-    return initialEvents.filter(
-      (e) =>
-        e.type.toLowerCase().includes(q) ||
-        (e.reason ?? "").toLowerCase().includes(q)
-    );
-  }, [initialEvents, search]);
+    const list = q
+      ? initialEvents.filter(
+          (e) =>
+            e.type.toLowerCase().includes(q) ||
+            (e.reason ?? "").toLowerCase().includes(q)
+        )
+      : initialEvents;
+
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      switch (eventSort.key) {
+        case "time":
+          cmp = compareTimestamps(a.created_at, b.created_at, eventSort.dir);
+          break;
+        case "type":
+          cmp = compareStrings(a.type, b.type, eventSort.dir);
+          break;
+        case "reason":
+          cmp = compareStrings(a.reason, b.reason, eventSort.dir);
+          break;
+      }
+      return cmp !== 0 ? cmp : compareTimestamps(a.created_at, b.created_at, "desc");
+    });
+  }, [initialEvents, search, eventSort]);
+
+  const sortedHourly = useMemo(() => {
+    return [...initialHourly].sort((a, b) => {
+      let cmp = 0;
+      switch (hourlySort.key) {
+        case "hour":
+          cmp = compareTimestamps(a.hour_at, b.hour_at, hourlySort.dir);
+          break;
+        case "group":
+          cmp = compareStrings(a.staff_group, b.staff_group, hourlySort.dir);
+          break;
+        case "picking":
+          cmp = compareNumbers(a.counts.picking, b.counts.picking, hourlySort.dir);
+          break;
+        case "on_break":
+          cmp = compareNumbers(a.counts.on_break, b.counts.on_break, hourlySort.dir);
+          break;
+        case "toilet":
+          cmp = compareNumbers(a.counts.toilet, b.counts.toilet, hourlySort.dir);
+          break;
+        case "total_present":
+          cmp = compareNumbers(a.counts.total_present, b.counts.total_present, hourlySort.dir);
+          break;
+        case "status":
+          cmp = compareStrings(
+            a.confirmed_at ? "Confirmed" : "Unconfirmed",
+            b.confirmed_at ? "Confirmed" : "Unconfirmed",
+            hourlySort.dir
+          );
+          break;
+      }
+      return cmp !== 0 ? cmp : compareTimestamps(a.hour_at, b.hour_at, "desc");
+    });
+  }, [initialHourly, hourlySort]);
 
   async function handleRunPurge() {
     setBanner(null);
@@ -129,9 +215,9 @@ export function ReportsClient({
             <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
               <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
-                  <th className="px-4 py-3">Time</th>
-                  <th className="px-4 py-3">Action</th>
-                  <th className="px-4 py-3">Reason</th>
+                  <SortableHeader label="Time" sortKey="time" sort={eventSort} onSort={handleEventSort} defaultDir="desc" className="px-4" />
+                  <SortableHeader label="Action" sortKey="type" sort={eventSort} onSort={handleEventSort} className="px-4" />
+                  <SortableHeader label="Reason" sortKey="reason" sort={eventSort} onSort={handleEventSort} className="px-4" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -166,24 +252,24 @@ export function ReportsClient({
             <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
               <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
-                  <th className="px-4 py-3">Hour</th>
-                  <th className="px-4 py-3">Group</th>
-                  <th className="px-4 py-3">Picking</th>
-                  <th className="px-4 py-3">On break</th>
-                  <th className="px-4 py-3">Toilet</th>
-                  <th className="px-4 py-3">Total present</th>
-                  <th className="px-4 py-3">Status</th>
+                  <SortableHeader label="Hour" sortKey="hour" sort={hourlySort} onSort={handleHourlySort} defaultDir="desc" className="px-4" />
+                  <SortableHeader label="Group" sortKey="group" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
+                  <SortableHeader label="Picking" sortKey="picking" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
+                  <SortableHeader label="On break" sortKey="on_break" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
+                  <SortableHeader label="Toilet" sortKey="toilet" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
+                  <SortableHeader label="Total present" sortKey="total_present" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
+                  <SortableHeader label="Status" sortKey="status" sort={hourlySort} onSort={handleHourlySort} className="px-4" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {initialHourly.length === 0 ? (
+                {sortedHourly.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="px-4 py-8 text-center text-sm text-slate-500">
                       No hourly snapshots recorded yet.
                     </td>
                   </tr>
                 ) : (
-                  initialHourly.map((h) => (
+                  sortedHourly.map((h) => (
                     <tr key={h.id}>
                       <td className="px-4 py-2.5 font-mono text-xs font-semibold">
                         {formatLondonTime(h.hour_at)}

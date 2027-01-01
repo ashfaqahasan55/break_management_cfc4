@@ -33,6 +33,14 @@ import {
   makeCustomShiftTypeKey,
 } from "@/lib/shift-types";
 import { playScanTone } from "@/lib/sound";
+import {
+  compareStrings,
+  compareTimestamps,
+  toggleSort,
+  type SortDirection,
+  type SortState,
+} from "@/lib/sort-utils";
+import { SortableHeader } from "./SortableHeader";
 import type {
   Chamber,
   Employee,
@@ -42,6 +50,7 @@ import type {
 } from "@/lib/types";
 
 type EntryMode = "scan" | "paste" | "manual";
+type RosterSortKey = "username" | "name" | "station" | "group" | "shift_type" | "finishes" | "added";
 
 interface RecentScanEntry {
   id: string;
@@ -111,6 +120,10 @@ export function ShiftSetupClient({
   // Roster filters
   const [rosterSearch, setRosterSearch] = useState("");
   const [rosterTypeFilter, setRosterTypeFilter] = useState("all");
+  const [rosterSort, setRosterSort] = useState<SortState<RosterSortKey>>({
+    key: "username",
+    dir: "asc",
+  });
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
   const shiftTypes = useMemo(() => getShiftTypes(shift?.settings), [shift?.settings]);
@@ -298,9 +311,13 @@ export function ShiftSetupClient({
     });
   }, [pasteText, effectiveDefaultShiftType, existingUsernames, onShiftUsernames, autoCreateEmployees, shift?.settings]);
 
+  function handleRosterSort(key: RosterSortKey, defaultDir: SortDirection = "asc") {
+    setRosterSort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
   const filteredMembers = useMemo(() => {
     const q = rosterSearch.trim().toLowerCase();
-    return members.filter((m) => {
+    const list = members.filter((m) => {
       if (rosterTypeFilter !== "all" && m.shift_type.toLowerCase() !== rosterTypeFilter) {
         return false;
       }
@@ -311,7 +328,38 @@ export function ShiftSetupClient({
         (m.station ?? "").toLowerCase().includes(q)
       );
     });
-  }, [members, rosterSearch, rosterTypeFilter]);
+
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      switch (rosterSort.key) {
+        case "username":
+          cmp = compareStrings(a.employee.username, b.employee.username, rosterSort.dir);
+          break;
+        case "name":
+          cmp = compareStrings(a.employee.display_name, b.employee.display_name, rosterSort.dir);
+          break;
+        case "station":
+          cmp = compareStrings(a.station, b.station, rosterSort.dir);
+          break;
+        case "group": {
+          const groupLabel = (m: ShiftMemberWithEmployee) =>
+            m.shift_type.toLowerCase() === "infill" ? "Infill" : "Main";
+          cmp = compareStrings(groupLabel(a), groupLabel(b), rosterSort.dir);
+          break;
+        }
+        case "shift_type":
+          cmp = compareStrings(a.shift_type, b.shift_type, rosterSort.dir);
+          break;
+        case "finishes":
+          cmp = compareTimestamps(a.expected_end_at, b.expected_end_at, rosterSort.dir);
+          break;
+        case "added":
+          cmp = compareTimestamps(a.created_at, b.created_at, rosterSort.dir);
+          break;
+      }
+      return cmp !== 0 ? cmp : compareStrings(a.employee.username, b.employee.username, "asc");
+    });
+  }, [members, rosterSearch, rosterTypeFilter, rosterSort]);
 
   function recordScanFeedback(username: string, outcome: ScanOutcome, message: string) {
     const entry: RecentScanEntry = {
@@ -1601,6 +1649,23 @@ on conflict do nothing;`}
               ))}
             </select>
 
+            <select
+              aria-label="Sort roster"
+              value={`${rosterSort.key}:${rosterSort.dir}`}
+              onChange={(e) => {
+                const [k, d] = e.target.value.split(":") as [RosterSortKey, SortDirection];
+                setRosterSort({ key: k, dir: d });
+              }}
+              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
+            >
+              <option value="username:asc">Sort: Username (A–Z)</option>
+              <option value="username:desc">Sort: Username (Z–A)</option>
+              <option value="added:desc">Sort: Recently added</option>
+              <option value="station:asc">Sort: Station (low→high)</option>
+              <option value="shift_type:asc">Sort: Shift type</option>
+              <option value="finishes:asc">Sort: Finish time</option>
+            </select>
+
             {members.length > 0 && (
               <button
                 type="button"
@@ -1618,12 +1683,12 @@ on conflict do nothing;`}
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
               <tr>
-                <th className="px-4 py-3">Username</th>
-                <th className="px-4 py-3">Name</th>
-                <th className="px-4 py-3">Station</th>
-                <th className="px-4 py-3">Group</th>
-                <th className="px-4 py-3">Shift type</th>
-                <th className="px-4 py-3">Finishes</th>
+                <SortableHeader label="Username" sortKey="username" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
+                <SortableHeader label="Name" sortKey="name" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
+                <SortableHeader label="Station" sortKey="station" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
+                <SortableHeader label="Group" sortKey="group" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
+                <SortableHeader label="Shift type" sortKey="shift_type" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
+                <SortableHeader label="Finishes" sortKey="finishes" sort={rosterSort} onSort={handleRosterSort} className="px-4" />
                 <th className="no-print px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>

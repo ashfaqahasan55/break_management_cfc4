@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase/client";
 import { formatLondonTime } from "@/lib/london-time";
 import { normalizeUsername } from "@/lib/paste-parser";
 import { playScanTone } from "@/lib/sound";
+import { compareStrings, compareTimestamps } from "@/lib/sort-utils";
 import type { Chamber, Shift, ShiftMemberWithEmployee } from "@/lib/types";
 
 interface OpenToiletVisit {
@@ -181,19 +182,33 @@ export function ToiletPageClient({
   }
 
   const outMembers = useMemo(
-    () => members.filter((m) => openByMember.has(m.id)),
+    () =>
+      members
+        .filter((m) => openByMember.has(m.id))
+        .sort((a, b) => {
+          const visitCmp = compareTimestamps(
+            openByMember.get(a.id)?.out_at,
+            openByMember.get(b.id)?.out_at,
+            "asc"
+          );
+          return visitCmp !== 0
+            ? visitCmp
+            : compareStrings(a.employee.username, b.employee.username, "asc");
+        }),
     [members, openByMember]
   );
 
   const filteredMembers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return members.filter((m) => {
-      if (!q) return true;
-      return (
-        m.employee.username.toLowerCase().includes(q) ||
-        (m.employee.display_name ?? "").toLowerCase().includes(q)
-      );
-    });
+    return members
+      .filter((m) => {
+        if (!q) return true;
+        return (
+          m.employee.username.toLowerCase().includes(q) ||
+          (m.employee.display_name ?? "").toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => compareStrings(a.employee.username, b.employee.username, "asc"));
   }, [members, search]);
 
   return (

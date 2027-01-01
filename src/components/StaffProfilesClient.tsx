@@ -3,8 +3,17 @@
 import { useMemo, useState } from "react";
 import { AlertCircle, CheckCircle2, ClipboardPaste, Edit3, Plus, Search, Trash2, X } from "lucide-react";
 import { parseRosterNamePaste, type ParsedRosterNameRow } from "@/lib/roster-name-parser";
+import {
+  compareStrings,
+  toggleSort,
+  type SortDirection,
+  type SortState,
+} from "@/lib/sort-utils";
+import { SortableHeader } from "./SortableHeader";
 import { createClient } from "@/lib/supabase/client";
 import type { Chamber, Employee } from "@/lib/types";
+
+type StaffSortKey = "username" | "display_name" | "chamber" | "status";
 
 export function StaffProfilesClient({
   initialChambers,
@@ -18,6 +27,7 @@ export function StaffProfilesClient({
   const [search, setSearch] = useState("");
   const [chamberFilter, setChamberFilter] = useState<string>("all");
   const [activeFilter, setActiveFilter] = useState<"active" | "inactive" | "all">("active");
+  const [sort, setSort] = useState<SortState<StaffSortKey>>({ key: "username", dir: "asc" });
 
   const [editing, setEditing] = useState<Employee | null>(null);
   const [showCreate, setShowCreate] = useState(false);
@@ -45,9 +55,13 @@ export function StaffProfilesClient({
     return map;
   }, [initialChambers]);
 
+  function handleSort(key: StaffSortKey, defaultDir: SortDirection = "asc") {
+    setSort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return employees.filter((emp) => {
+    const list = employees.filter((emp) => {
       if (chamberFilter !== "all" && emp.home_chamber_id !== chamberFilter) return false;
       if (activeFilter === "active" && !emp.active) return false;
       if (activeFilter === "inactive" && emp.active) return false;
@@ -57,7 +71,32 @@ export function StaffProfilesClient({
         (emp.display_name ?? "").toLowerCase().includes(q)
       );
     });
-  }, [employees, search, chamberFilter, activeFilter]);
+
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      switch (sort.key) {
+        case "username":
+          cmp = compareStrings(a.username, b.username, sort.dir);
+          break;
+        case "display_name":
+          cmp = compareStrings(a.display_name, b.display_name, sort.dir);
+          break;
+        case "chamber":
+          cmp = compareStrings(
+            chamberMap.get(a.home_chamber_id) ?? "",
+            chamberMap.get(b.home_chamber_id) ?? "",
+            sort.dir
+          );
+          break;
+        case "status": {
+          const val = (e: Employee) => (e.active ? 0 : 1);
+          cmp = sort.dir === "asc" ? val(a) - val(b) : val(b) - val(a);
+          break;
+        }
+      }
+      return cmp !== 0 ? cmp : compareStrings(a.username, b.username, "asc");
+    });
+  }, [employees, search, chamberFilter, activeFilter, sort, chamberMap]);
 
   function openCreate() {
     setEditing(null);
@@ -399,10 +438,10 @@ export function StaffProfilesClient({
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
               <tr>
-                <th className="px-4 py-3">Username</th>
-                <th className="px-4 py-3">Display name</th>
-                <th className="px-4 py-3">Home chamber</th>
-                <th className="px-4 py-3">Status</th>
+                <SortableHeader label="Username" sortKey="username" sort={sort} onSort={handleSort} className="px-4" />
+                <SortableHeader label="Display name" sortKey="display_name" sort={sort} onSort={handleSort} className="px-4" />
+                <SortableHeader label="Home chamber" sortKey="chamber" sort={sort} onSort={handleSort} className="px-4" />
+                <SortableHeader label="Status" sortKey="status" sort={sort} onSort={handleSort} className="px-4" />
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>

@@ -6,9 +6,11 @@ import {
   ArrowRightLeft,
   Barcode,
   BellOff,
+  Check,
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  Copy,
   History,
   LogOut,
   Play,
@@ -24,6 +26,15 @@ import { createClient } from "@/lib/supabase/client";
 import { formatLondonTime, getShiftStartDate } from "@/lib/london-time";
 import { getChamberTheme } from "@/lib/chamber-theme";
 import { playScanTone } from "@/lib/sound";
+import {
+  compareNumbers,
+  compareStrings,
+  compareTimestamps,
+  toggleSort,
+  type SortDirection,
+  type SortState,
+} from "@/lib/sort-utils";
+import { SortableHeader } from "./SortableHeader";
 import {
   ALL_LIVE_STATUSES,
   computeLiveStatus,
@@ -107,26 +118,24 @@ interface StationChangeRow {
   created_at: string;
 }
 
-interface StaffHistoryEvent {
-  id: string;
-  type: string;
-  reason: string | null;
-  created_at: string;
-}
+type LiveSortKey =
+  | "status"
+  | "username"
+  | "station"
+  | "new_station"
+  | "b1"
+  | "b2";
 
-interface PastShiftBreakRow {
-  shift_date: string;
-  chamber_name: string;
-  station: string | null;
-  new_station: string | null;
-  breaks: {
-    break_no: number;
-    starts_at: string;
-    minutes: number;
-    started_at: string | null;
-    returned_at: string | null;
-  }[];
-}
+const LIVE_STATUS_PRIORITY: Record<LiveStatus, number> = {
+  "Due back": 0,
+  Late: 1,
+  "Break due": 2,
+  "On break": 3,
+  Toilet: 4,
+  Picking: 5,
+  Expected: 6,
+  "Gone home": 7,
+};
 
 const EXTERNAL_AREAS = ["Inbound / Decant", "Bagging", "Despatch"];
 
@@ -173,6 +182,10 @@ export function LiveBoardClient({
   const [slotFilter, setSlotFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [sort, setSort] = useState<SortState<LiveSortKey>>({
+    key: "status",
+    dir: "asc",
+  });
 
   // Break barcode scanner state
   const scanInputRef = useRef<HTMLInputElement | null>(null);
@@ -197,6 +210,15 @@ export function LiveBoardClient({
     errors: string[];
   } | null>(null);
 
+  // Legacy Google Sheet copy-out modal (shares bulk_paste_scan_enabled toggle)
+  const [showCopySheetModal, setShowCopySheetModal] = useState(false);
+  const [copySheetMode, setCopySheetMode] = useState<"currently_out" | "scanned_out" | "returned">(
+    "currently_out"
+  );
+  const [copySheetSlotFilter, setCopySheetSlotFilter] = useState<string>("all");
+  const [copySheetIncludeTime, setCopySheetIncludeTime] = useState(false);
+  const [copySheetCopied, setCopySheetCopied] = useState(false);
+
   // Transfer modal & chamber moves log
   const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
   const [customOutArea, setCustomOutArea] = useState("");
@@ -204,12 +226,6 @@ export function LiveBoardClient({
   const [showMovesModal, setShowMovesModal] = useState(false);
   const [stationChanges, setStationChanges] = useState<StationChangeRow[]>([]);
   const [showStationHistoryModal, setShowStationHistoryModal] = useState(false);
-
-  // Per-staff shift history modal (tonight's breaks, station changes, and past shifts)
-  const [historyMember, setHistoryMember] = useState<ExtendedShiftMember | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyEvents, setHistoryEvents] = useState<StaffHistoryEvent[]>([]);
-  const [historyPastShifts, setHistoryPastShifts] = useState<PastShiftBreakRow[]>([]);
 
   // Add staff coming from another area (e.g. Inbound / Decant -> Pick)
   const [showIncomingAreaModal, setShowIncomingAreaModal] = useState(false);
@@ -654,9 +670,13 @@ export function LiveBoardClient({
     [rows]
   );
 
+  function handleSort(key: LiveSortKey, defaultDir: SortDirection = "asc") {
+    setSort((prev) => toggleSort(prev, key, defaultDir));
+  }
+
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return rows.filter((r) => {
+    const filtered = rows.filter((r) => {
       if (statusFilter !== "all" && r.status !== statusFilter) return false;
       if (groupFilter === "main" && r.isInfill) return false;
       if (groupFilter === "infill" && !r.isInfill) return false;
@@ -675,7 +695,45 @@ export function LiveBoardClient({
         (r.member.new_station ?? "").toLowerCase().includes(q)
       );
     });
-  }, [rows, statusFilter, groupFilter, slotFilter, slotOptions, search]);
+
+    const tieBreak = (a: (typeof rows)[number], b: (typeof rows)[number]) => {
+      const stCmp = compareStrings(
+        a.member.new_station ?? a.member.station,
+        b.member.new_station ?? b.member.station
+      );
+      if (stCmp !== 0) return stCmp;
+      return compareStrings(a.member.employee.username, b.member.employee.username);
+    };
+
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      switch (sort.key) {
+        case "status":
+          cmp = compareNumbers(
+            LIVE_STATUS_PRIORITY[a.status],
+            LIVE_STATUS_PRIORITY[b.status],
+            sort.dir
+          );
+          break;
+        case "username":
+          cmp = compareStrings(a.member.employee.username, b.member.employee.username, sort.dir);
+          break;
+        case "station":
+          cmp = compareStrings(a.member.station, b.member.station, sort.dir);
+          break;
+        case "new_station":
+          cmp = compareStrings(a.member.new_station, b.member.new_station, sort.dir);
+          break;
+        case "b1":
+          cmp = compareTimestamps(a.firstBreak?.startsAt, b.firstBreak?.startsAt, sort.dir);
+          break;
+        case "b2":
+          cmp = compareTimestamps(a.secondBreak?.startsAt, b.secondBreak?.startsAt, sort.dir);
+          break;
+      }
+      return cmp !== 0 ? cmp : tieBreak(a, b);
+    });
+  }, [rows, statusFilter, groupFilter, slotFilter, slotOptions, search, sort]);
 
   const stationDiffPreview = useMemo(() => {
     if (!stationPasteText.trim()) return null;
@@ -884,6 +942,75 @@ export function LiveBoardClient({
 
     return { items, readyCount, skippedCount, unknownCount, invalidOrDupCount };
   }, [bulkScanText, bulkScanMode, bulkScanSlotFilter, rows, slotOptions]);
+
+  const copySheetData = useMemo(() => {
+    const targetSlot =
+      copySheetSlotFilter !== "all"
+        ? slotOptions.find((o) => o.value === copySheetSlotFilter) ?? null
+        : null;
+
+    const entries: { username: string; timestamp: string | null; sortMs: number }[] = [];
+
+    for (const r of rows) {
+      const breaks = [r.firstBreak, r.secondBreak].filter(
+        (b): b is LiveAssignmentInput => Boolean(b)
+      );
+
+      let matched: LiveAssignmentInput | null = null;
+      for (const b of breaks) {
+        if (targetSlot && (b.breakNo !== targetSlot.breakNo || b.startsAt !== targetSlot.startsAt)) {
+          continue;
+        }
+        if (copySheetMode === "currently_out" && b.startedAt && !b.returnedAt) {
+          matched = b;
+          break;
+        }
+        if (copySheetMode === "scanned_out" && b.startedAt) {
+          matched = b;
+        }
+        if (copySheetMode === "returned" && b.returnedAt) {
+          matched = b;
+        }
+      }
+
+      if (!matched) continue;
+      const ts = copySheetMode === "returned" ? matched.returnedAt : matched.startedAt;
+      entries.push({
+        username: r.member.employee.username.toUpperCase(),
+        timestamp: ts,
+        sortMs: ts ? new Date(ts).getTime() : 0,
+      });
+    }
+
+    entries.sort((a, b) => a.sortMs - b.sortMs || a.username.localeCompare(b.username));
+
+    const lines = entries.map((e) =>
+      copySheetIncludeTime && e.timestamp ? `${e.username}\t${formatLondonTime(e.timestamp)}` : e.username
+    );
+
+    return { count: entries.length, text: lines.join("\n") };
+  }, [rows, slotOptions, copySheetMode, copySheetSlotFilter, copySheetIncludeTime]);
+
+  async function handleCopyForSheet() {
+    if (!copySheetData.text) return;
+    try {
+      await navigator.clipboard.writeText(copySheetData.text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = copySheetData.text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopySheetCopied(true);
+    setStatusBanner(
+      `Copied ${copySheetData.count} username${copySheetData.count === 1 ? "" : "s"} for Google Sheet.`
+    );
+    setTimeout(() => setCopySheetCopied(false), 2000);
+  }
 
   async function handleApplyBulkScan() {
     if (!bulkScanPreview || bulkScanPreview.readyCount === 0 || !shift) return;
@@ -1556,71 +1683,6 @@ export function LiveBoardClient({
     }
   }
 
-  async function openStaffHistory(member: ExtendedShiftMember) {
-    setHistoryMember(member);
-    setHistoryLoading(true);
-    setHistoryEvents([]);
-    setHistoryPastShifts([]);
-    try {
-      const [{ data: evRows }, { data: pastRows }] = await Promise.all([
-        supabase
-          .from("events")
-          .select("id, type, reason, created_at")
-          .eq("shift_member_id", member.id)
-          .order("created_at", { ascending: false })
-          .limit(30),
-        supabase
-          .from("shift_members")
-          .select(
-            "id, station, new_station, shift:shifts!inner(shift_date), chamber:chambers(name), assignments(break_no, minutes, started_at, returned_at, slot:break_slots(starts_at))"
-          )
-          .eq("employee_id", member.employee_id)
-          .neq("id", member.id)
-          .order("created_at", { ascending: false })
-          .limit(10),
-      ]);
-
-      setHistoryEvents((evRows ?? []) as StaffHistoryEvent[]);
-
-      const formattedPast: PastShiftBreakRow[] = [];
-      for (const row of (pastRows ?? []) as unknown as {
-        station: string | null;
-        new_station: string | null;
-        shift: { shift_date: string } | null;
-        chamber: { name: string } | null;
-        assignments: {
-          break_no: number;
-          minutes: number;
-          started_at: string | null;
-          returned_at: string | null;
-          slot: { starts_at: string } | null;
-        }[];
-      }[]) {
-        if (!row.shift) continue;
-        formattedPast.push({
-          shift_date: row.shift.shift_date,
-          chamber_name: row.chamber?.name ?? "Chamber",
-          station: row.station,
-          new_station: row.new_station,
-          breaks: (row.assignments ?? [])
-            .filter((a) => a.slot?.starts_at)
-            .map((a) => ({
-              break_no: a.break_no,
-              starts_at: a.slot!.starts_at,
-              minutes: a.minutes,
-              started_at: a.started_at,
-              returned_at: a.returned_at,
-            }))
-            .sort((a, b) => a.break_no - b.break_no),
-        });
-      }
-      formattedPast.sort((a, b) => b.shift_date.localeCompare(a.shift_date));
-      setHistoryPastShifts(formattedPast);
-    } finally {
-      setHistoryLoading(false);
-    }
-  }
-
   async function handleAddExternalArrival(e: React.FormEvent) {
     e.preventDefault();
     if (!shift) return;
@@ -1745,17 +1807,30 @@ export function LiveBoardClient({
             className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium"
           />
           {bulkPasteScanEnabled && (
-            <button
-              type="button"
-              onClick={() => {
-                setBulkScanResult(null);
-                setShowBulkScanModal(true);
-              }}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
-            >
-              <Barcode className="h-3.5 w-3.5" />
-              <span>Paste Scan</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkScanResult(null);
+                  setShowBulkScanModal(true);
+                }}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+              >
+                <Barcode className="h-3.5 w-3.5" />
+                <span>Paste Scan</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCopySheetCopied(false);
+                  setShowCopySheetModal(true);
+                }}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy for Sheet</span>
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -2059,6 +2134,23 @@ export function LiveBoardClient({
                 <option value="main">Main only ({mainRows.length})</option>
                 <option value="infill">Infill only ({infillRows.length})</option>
               </select>
+              <select
+                aria-label="Sort live board"
+                value={`${sort.key}:${sort.dir}`}
+                onChange={(e) => {
+                  const [k, d] = e.target.value.split(":") as [LiveSortKey, SortDirection];
+                  setSort({ key: k, dir: d });
+                }}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold"
+              >
+                <option value="status:asc">Sort: Action needed first</option>
+                <option value="username:asc">Sort: Username (A–Z)</option>
+                <option value="username:desc">Sort: Username (Z–A)</option>
+                <option value="station:asc">Sort: Station (low→high)</option>
+                <option value="new_station:asc">Sort: Current station (low→high)</option>
+                <option value="b1:asc">Sort: 1st Break (earliest)</option>
+                <option value="b2:asc">Sort: 2nd Break (earliest)</option>
+              </select>
             </div>
 
             {selectedIds.length > 0 && (
@@ -2090,12 +2182,12 @@ export function LiveBoardClient({
                 <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
                   <tr>
                     <th className="px-3 py-3 w-8" />
-                    <th className="px-3 py-3">Username</th>
-                    <th className="px-3 py-3">Station</th>
-                    <th className="px-3 py-3">Current station</th>
-                    <th className="px-3 py-3">Status</th>
-                    <th className="px-3 py-3">1st Break</th>
-                    <th className="px-3 py-3">2nd Break</th>
+                    <SortableHeader label="Username" sortKey="username" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="Station" sortKey="station" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="Current station" sortKey="new_station" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="Status" sortKey="status" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="1st Break" sortKey="b1" sort={sort} onSort={handleSort} />
+                    <SortableHeader label="2nd Break" sortKey="b2" sort={sort} onSort={handleSort} />
                     <th className="px-3 py-3 text-right">One-tap actions</th>
                   </tr>
                 </thead>
@@ -2123,15 +2215,9 @@ export function LiveBoardClient({
                           />
                         </td>
                         <td className="px-3 py-2.5">
-                          <button
-                            type="button"
-                            onClick={() => openStaffHistory(r.member)}
-                            title="View break & station history"
-                            className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 hover:text-indigo-700 hover:underline"
-                          >
-                            <span>{r.member.employee.username}</span>
-                            <History className="h-3 w-3 text-slate-400" />
-                          </button>
+                          <div className="font-mono font-bold text-slate-900">
+                            {r.member.employee.username}
+                          </div>
                           <div className="text-[11px] uppercase font-semibold text-slate-500">
                             {r.member.shift_type}
                             {r.infillPastEnd && (
@@ -2335,6 +2421,125 @@ export function LiveBoardClient({
             </table>
           </div>
         </section>
+      )}
+
+      {/* Legacy Google Sheet Copy for Sheet Modal */}
+      {showCopySheetModal && bulkPasteScanEnabled && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-xl flex-col rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Copy for Google Sheet</h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Copy staff scanned in this app (one username per line) to paste directly into a
+                  column in your legacy Google Sheet.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCopySheetModal(false)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex gap-1 rounded-xl bg-slate-100 p-1">
+                {(
+                  [
+                    { id: "currently_out", label: "Currently Out" },
+                    { id: "scanned_out", label: "Scanned Out (all)" },
+                    { id: "returned", label: "Returned (Back)" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setCopySheetMode(m.id);
+                      setCopySheetCopied(false);
+                    }}
+                    className={`min-h-[36px] rounded-lg px-3 text-xs font-bold transition ${
+                      copySheetMode === m.id
+                        ? m.id === "returned"
+                          ? "bg-emerald-700 text-white shadow-sm"
+                          : "bg-indigo-600 text-white shadow-sm"
+                        : "text-slate-700 hover:bg-white/70"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                aria-label="Filter copied staff by break slot"
+                value={copySheetSlotFilter}
+                onChange={(e) => {
+                  setCopySheetSlotFilter(e.target.value);
+                  setCopySheetCopied(false);
+                }}
+                className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+              >
+                <option value="all">Any slot</option>
+                {slotOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <label className="inline-flex w-fit cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={copySheetIncludeTime}
+                onChange={(e) => {
+                  setCopySheetIncludeTime(e.target.checked);
+                  setCopySheetCopied(false);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900"
+              />
+              <span>Include scan time (tab-separated)</span>
+            </label>
+
+            <textarea
+              readOnly
+              rows={8}
+              value={copySheetData.text}
+              onFocus={(e) => e.currentTarget.select()}
+              placeholder="No matching staff scanned yet for this filter."
+              className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 font-mono text-xs uppercase text-slate-900 focus:border-slate-500 focus:outline-none"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-slate-500">
+                <strong>{copySheetData.count}</strong>{" "}
+                {copySheetData.count === 1 ? "username" : "usernames"} ready · Disable anytime in{" "}
+                <strong>Settings</strong>.
+              </span>
+              <button
+                type="button"
+                disabled={copySheetData.count === 0}
+                onClick={handleCopyForSheet}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-slate-900 px-5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+              >
+                {copySheetCopied ? (
+                  <>
+                    <Check className="h-4 w-4 text-emerald-400" />
+                    <span>Copied {copySheetData.count}!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" />
+                    <span>Copy {copySheetData.count} usernames</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Legacy Google Sheet Bulk Paste Scan Modal */}
@@ -2636,223 +2841,6 @@ export function LiveBoardClient({
                   </tbody>
                 </table>
               )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Per-Staff Break & Station History Modal */}
-      {historyMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl bg-white p-6 shadow-xl">
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900">
-                  <span className="font-mono">{historyMember.employee.username}</span>
-                  {historyMember.employee.display_name && (
-                    <span className="ml-2 text-sm font-normal text-slate-600">
-                      {historyMember.employee.display_name}
-                    </span>
-                  )}
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Break history &amp; station changes
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setHistoryMember(null)}
-                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Close
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
-              {/* Tonight's Station Changes */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                  Tonight&apos;s Stations (DD {shiftDate})
-                </h3>
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-2">
-                  <div className="flex flex-wrap gap-4">
-                    <span>
-                      Starting: <strong className="font-mono">{historyMember.station ?? "—"}</strong>
-                    </span>
-                    <span>
-                      Current:{" "}
-                      <strong className="font-mono text-indigo-700">
-                        {historyMember.new_station ?? historyMember.station ?? "—"}
-                      </strong>
-                    </span>
-                  </div>
-                  {(() => {
-                    const memberStations = stationChanges.filter(
-                      (sc) => sc.shift_member_id === historyMember.id
-                    );
-                    if (memberStations.length === 0) {
-                      return <div className="text-slate-500">No station changes recorded tonight.</div>;
-                    }
-                    return (
-                      <ul className="space-y-1 border-t border-slate-200 pt-2">
-                        {memberStations.map((sc) => (
-                          <li key={sc.id} className="flex items-center justify-between">
-                            <span className="font-mono">
-                              {sc.from_station ?? "—"} →{" "}
-                              <strong className="text-indigo-700">{sc.to_station ?? "—"}</strong>
-                            </span>
-                            <span className="font-mono text-slate-500">
-                              {formatLondonTime(sc.created_at)}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    );
-                  })()}
-                </div>
-              </div>
-
-              {/* Tonight's Break History */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                  Tonight&apos;s Breaks
-                </h3>
-                {(() => {
-                  const list = assignmentsByMember.get(historyMember.id) ?? [];
-                  if (list.length === 0) {
-                    return (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
-                        No breaks assigned yet tonight.
-                      </div>
-                    );
-                  }
-                  return (
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {list.map((b) => {
-                        const actualMins =
-                          b.startedAt && b.returnedAt
-                            ? Math.round(
-                                (new Date(b.returnedAt).getTime() - new Date(b.startedAt).getTime()) /
-                                  60_000
-                              )
-                            : null;
-                        return (
-                          <div
-                            key={b.id}
-                            className="rounded-xl border border-slate-200 bg-white p-3 text-xs space-y-1"
-                          >
-                            <div className="flex items-center justify-between font-bold">
-                              <span>
-                                Break {b.breakNo} · {formatLondonTime(b.startsAt)}
-                              </span>
-                              <span className="text-slate-500">{b.minutes}m</span>
-                            </div>
-                            <div className="text-slate-600 font-mono">
-                              Out: {b.startedAt ? formatLondonTime(b.startedAt) : "—"} · Back:{" "}
-                              {b.returnedAt ? formatLondonTime(b.returnedAt) : "—"}
-                              {actualMins !== null && (
-                                <span className="ml-1 font-semibold text-slate-900">
-                                  ({actualMins}m)
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
-
-                {historyLoading ? (
-                  <div className="text-xs text-slate-500">Loading activity log…</div>
-                ) : historyEvents.length > 0 ? (
-                  <div className="rounded-xl border border-slate-200 overflow-hidden">
-                    <table className="min-w-full divide-y divide-slate-200 text-left text-[11px]">
-                      <thead className="bg-slate-50 font-semibold uppercase text-slate-600">
-                        <tr>
-                          <th className="px-3 py-1.5">Event</th>
-                          <th className="px-3 py-1.5">Details</th>
-                          <th className="px-3 py-1.5 text-right">Time</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {historyEvents.map((ev) => (
-                          <tr key={ev.id}>
-                            <td className="px-3 py-1.5 font-mono font-semibold text-slate-800">
-                              {ev.type}
-                            </td>
-                            <td className="px-3 py-1.5 text-slate-600">{ev.reason ?? "—"}</td>
-                            <td className="px-3 py-1.5 text-right font-mono text-slate-500">
-                              {formatLondonTime(ev.created_at)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : null}
-              </div>
-
-              {/* Recent Past Shifts Break History */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                  Recent Past Shifts ({historyPastShifts.length})
-                </h3>
-                {historyLoading ? (
-                  <div className="text-xs text-slate-500">Loading past shifts…</div>
-                ) : historyPastShifts.length === 0 ? (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
-                    No previous shift records found.
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-slate-200 overflow-hidden">
-                    <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                      <thead className="bg-slate-50 font-semibold uppercase text-slate-600">
-                        <tr>
-                          <th className="px-3 py-2">DD Date</th>
-                          <th className="px-3 py-2">Chamber / Station</th>
-                          <th className="px-3 py-2">Breaks</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {historyPastShifts.map((ps, idx) => (
-                          <tr key={`${ps.shift_date}-${idx}`}>
-                            <td className="px-3 py-2 font-mono font-semibold text-slate-900">
-                              {ps.shift_date}
-                            </td>
-                            <td className="px-3 py-2">
-                              <span>{ps.chamber_name}</span>
-                              {(ps.new_station ?? ps.station) && (
-                                <span className="ml-1.5 font-mono text-slate-600">
-                                  ({ps.new_station ?? ps.station})
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
-                              {ps.breaks.length === 0
-                                ? "—"
-                                : ps.breaks
-                                    .map(
-                                      (b) =>
-                                        `B${b.break_no} ${formatLondonTime(b.starts_at)}${
-                                          b.started_at
-                                            ? ` (${formatLondonTime(b.started_at)}–${
-                                                b.returned_at
-                                                  ? formatLondonTime(b.returned_at)
-                                                  : "…"
-                                              })`
-                                            : ""
-                                        }`
-                                    )
-                                    .join(" · ")}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             </div>
           </div>
         </div>
