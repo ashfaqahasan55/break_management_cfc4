@@ -118,6 +118,33 @@ interface StationChangeRow {
   created_at: string;
 }
 
+interface CrossChamberBreakSummary {
+  id: string;
+  break_no: 1 | 2;
+  starts_at: string;
+  minutes: number;
+  started_at: string | null;
+  returned_at: string | null;
+}
+
+interface CrossChamberMatch {
+  found: true;
+  shift_member_id: string;
+  version: number;
+  username: string;
+  display_name: string | null;
+  chamber_id: string;
+  chamber_name: string;
+  shift_type: string;
+  station: string | null;
+  new_station: string | null;
+  arrived_at: string | null;
+  gone_at: string | null;
+  moved_to_area: string | null;
+  first_break: CrossChamberBreakSummary | null;
+  second_break: CrossChamberBreakSummary | null;
+}
+
 type LiveSortKey =
   | "status"
   | "username"
@@ -221,6 +248,7 @@ export function LiveBoardClient({
 
   // Transfer modal & chamber moves log
   const [transferMember, setTransferMember] = useState<ExtendedShiftMember | null>(null);
+  const [crossChamberMatch, setCrossChamberMatch] = useState<CrossChamberMatch | null>(null);
   const [customOutArea, setCustomOutArea] = useState("");
   const [chamberMoves, setChamberMoves] = useState<ChamberMoveRow[]>([]);
   const [showMovesModal, setShowMovesModal] = useState(false);
@@ -1274,6 +1302,25 @@ export function LiveBoardClient({
 
     const row = rows.find((r) => r.member.employee.username.toUpperCase() === raw);
     if (!row) {
+      if (shift) {
+        try {
+          const { data: otherData, error: otherErr } = await supabase.rpc(
+            "find_shift_member_other_chamber",
+            {
+              p_shift_id: shift.id,
+              p_chamber_id: selectedChamberId,
+              p_username: raw,
+            }
+          );
+          if (!otherErr && otherData && (otherData as { found?: boolean }).found) {
+            setCrossChamberMatch(otherData as CrossChamberMatch);
+            playScanTone("duplicate", soundEnabled);
+            return;
+          }
+        } catch {
+          // Fall back to standard not-on-shift message if lookup is unavailable
+        }
+      }
       setErrorBanner(`${raw} is not on this chamber's shift.`);
       playScanTone("unknown", soundEnabled);
       requestAnimationFrame(() => scanInputRef.current?.focus());
@@ -1560,6 +1607,76 @@ export function LiveBoardClient({
       }
       setSelectedIds([]);
       await loadData();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCrossChamberAction(
+    match: CrossChamberMatch,
+    scanAction: "none" | "started" | "back"
+  ) {
+    setErrorBanner(null);
+    setStatusBanner(null);
+    if (!navigator.onLine) {
+      setErrorBanner("Offline — action NOT saved.");
+      playScanTone("invalid", soundEnabled);
+      return;
+    }
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("transfer_and_scan_break", {
+        p_shift_member_id: match.shift_member_id,
+        p_expected_version: match.version,
+        p_target_chamber_id: selectedChamberId,
+        p_scan_action: scanAction,
+        p_request_id: makeRequestId(`xchamber_${scanAction}`),
+      });
+      if (error) {
+        setErrorBanner(error.message);
+        playScanTone("invalid", soundEnabled);
+        return;
+      }
+      const res = data as {
+        status: string;
+        message?: string;
+        from_chamber_name?: string;
+        to_chamber_name?: string;
+        break_no?: number;
+        slot_starts_at?: string | null;
+      };
+      if (res.status === "conflict") {
+        setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
+        playScanTone("duplicate", soundEnabled);
+      } else if (res.status === "moved_only") {
+        setStatusBanner(
+          res.message ??
+            `Moved ${match.username} from ${res.from_chamber_name ?? match.chamber_name} to ${res.to_chamber_name ?? "this chamber"}.`
+        );
+        playScanTone("duplicate", soundEnabled);
+      } else {
+        const fromName = res.from_chamber_name ?? match.chamber_name;
+        const toName =
+          res.to_chamber_name ??
+          initialChambers.find((c) => c.id === selectedChamberId)?.name ??
+          "this chamber";
+        if (scanAction === "started" && res.break_no) {
+          const slotLabel = res.slot_starts_at ? ` (${formatLondonTime(res.slot_starts_at)})` : "";
+          setStatusBanner(
+            `Moved ${match.username} from ${fromName} → ${toName} and scanned OUT for B${res.break_no}${slotLabel}.`
+          );
+        } else if (scanAction === "back" && res.break_no) {
+          setStatusBanner(
+            `Moved ${match.username} from ${fromName} → ${toName} and scanned BACK from B${res.break_no}.`
+          );
+        } else {
+          setStatusBanner(`Moved ${match.username} from ${fromName} → ${toName}.`);
+        }
+        playScanTone("success", soundEnabled);
+      }
+      setCrossChamberMatch(null);
+      await loadData();
+      requestAnimationFrame(() => scanInputRef.current?.focus());
     } finally {
       setSaving(false);
     }
@@ -2969,6 +3086,176 @@ export function LiveBoardClient({
           </button>
         </div>
       )}
+
+      {/* Cross-Chamber Scan Modal (person is in the other chamber on tonight's shift) */}
+      {crossChamberMatch &&
+        (() => {
+          const targetChamberName =
+            initialChambers.find((c) => c.id === selectedChamberId)?.name ?? "this chamber";
+          const outBreak =
+            crossChamberMatch.first_break &&
+            crossChamberMatch.first_break.started_at &&
+            !crossChamberMatch.first_break.returned_at
+              ? crossChamberMatch.first_break
+              : crossChamberMatch.second_break &&
+                crossChamberMatch.second_break.started_at &&
+                !crossChamberMatch.second_break.returned_at
+              ? crossChamberMatch.second_break
+              : null;
+          const nextUnstarted =
+            crossChamberMatch.first_break && !crossChamberMatch.first_break.started_at
+              ? crossChamberMatch.first_break
+              : crossChamberMatch.second_break && !crossChamberMatch.second_break.started_at
+              ? crossChamberMatch.second_break
+              : null;
+          const canScanOut =
+            !crossChamberMatch.gone_at &&
+            !outBreak &&
+            (Boolean(nextUnstarted) ||
+              !crossChamberMatch.first_break ||
+              (!crossChamberMatch.second_break &&
+                crossChamberMatch.shift_type.toLowerCase() !== "10pm" &&
+                crossChamberMatch.shift_type.toLowerCase() !== "infill"));
+          const preferBack =
+            Boolean(outBreak) && (scanMode === "back" || scanMode === "auto");
+
+          return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4">
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="cross-chamber-dialog-title"
+                className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl space-y-4"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+                    <AlertTriangle className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2
+                      id="cross-chamber-dialog-title"
+                      className="text-base font-bold text-slate-900"
+                    >
+                      Found in {crossChamberMatch.chamber_name}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      <span className="font-mono font-bold text-slate-900">
+                        {crossChamberMatch.username}
+                      </span>
+                      {crossChamberMatch.display_name
+                        ? ` (${crossChamberMatch.display_name})`
+                        : ""}{" "}
+                      is still listed in <strong>{crossChamberMatch.chamber_name}</strong>, not{" "}
+                      <strong>{targetChamberName}</strong>.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Shift / Station</span>
+                    <span className="font-mono font-semibold uppercase text-slate-900">
+                      {crossChamberMatch.shift_type} ·{" "}
+                      {crossChamberMatch.new_station ?? crossChamberMatch.station ?? "—"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">1st Break</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {crossChamberMatch.first_break
+                        ? `${formatLondonTime(crossChamberMatch.first_break.starts_at)}${
+                            crossChamberMatch.first_break.returned_at
+                              ? " (Done)"
+                              : crossChamberMatch.first_break.started_at
+                              ? " (Out)"
+                              : ""
+                          }`
+                        : "Unassigned"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">2nd Break</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {crossChamberMatch.second_break
+                        ? `${formatLondonTime(crossChamberMatch.second_break.starts_at)}${
+                            crossChamberMatch.second_break.returned_at
+                              ? " (Done)"
+                              : crossChamberMatch.second_break.started_at
+                              ? " (Out)"
+                              : ""
+                          }`
+                        : "—"}
+                    </span>
+                  </div>
+                  {crossChamberMatch.moved_to_area && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 font-semibold text-amber-900">
+                      Currently marked moved to {crossChamberMatch.moved_to_area}. Moving here will
+                      return them to Pick.
+                    </div>
+                  )}
+                  {crossChamberMatch.gone_at && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-900">
+                      Already marked gone home.
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  {preferBack && outBreak && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleCrossChamberAction(crossChamberMatch, "back")}
+                      className="w-full min-h-[44px] rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      Move to {targetChamberName} &amp; Scan Back (B{outBreak.break_no})
+                    </button>
+                  )}
+
+                  {!preferBack && canScanOut && scanMode !== "back" && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleCrossChamberAction(crossChamberMatch, "started")}
+                      className="w-full min-h-[44px] rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      Move to {targetChamberName} &amp; Scan Out
+                      {nextUnstarted
+                        ? ` (B${nextUnstarted.break_no} · ${formatLondonTime(nextUnstarted.starts_at)})`
+                        : " (auto-assign slot)"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleCrossChamberAction(crossChamberMatch, "none")}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Move to {targetChamberName} only
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setCrossChamberMatch(null);
+                      requestAnimationFrame(() => scanInputRef.current?.focus());
+                    }}
+                    className="w-full min-h-[40px] rounded-xl text-sm font-semibold text-slate-500 hover:bg-slate-100"
+                  >
+                    Cancel
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-slate-500">
+                  Keeps their existing break slot timing and records the transfer in{" "}
+                  <strong>Moves</strong> for both chambers.
+                </p>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Chamber / Area Transfer Modal */}
       {transferMember && (
