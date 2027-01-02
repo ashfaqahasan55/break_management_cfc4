@@ -54,6 +54,7 @@ import {
   parseGoogleSheetStations,
 } from "@/lib/station-paste-parser";
 import { parseBulkScanUsernames } from "@/lib/bulk-scan-parser";
+import { UpdateStationsModal } from "./UpdateStationsModal";
 import type { Chamber, Employee, Shift, ShiftMember } from "@/lib/types";
 
 interface ExtendedShiftMember extends ShiftMember {
@@ -862,12 +863,15 @@ export function LiveBoardClient({
     const decoratedByBase = buildDecoratedStationMap(
       members.flatMap((m) => [m.station, m.new_station])
     );
+    const chamberName =
+      initialChambers.find((c) => c.id === selectedChamberId)?.name ?? null;
     const parsed = parseGoogleSheetStations(stationPasteText, {
       members: members.map((m) => ({
         username: m.employee.username,
         displayName: m.employee.display_name,
       })),
       decoratedByBase,
+      chamberName,
     });
     const currentMap = new Map<string, string | null>();
     for (const m of members) {
@@ -875,7 +879,7 @@ export function LiveBoardClient({
     }
     const diff = computeStationDiff(parsed.rows, currentMap);
     return { parsed, diff };
-  }, [stationPasteText, members]);
+  }, [stationPasteText, members, initialChambers, selectedChamberId]);
 
   const bulkScanPreview = useMemo(() => {
     if (!bulkScanText.trim()) return null;
@@ -3152,62 +3156,16 @@ export function LiveBoardClient({
         </div>
       )}
 
-      {/* Update Stations Paste Modal */}
+      {/* Update Stations CSV / Paste Modal */}
       {showStationModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-900">Update Stations (Paste)</h2>
-              <button
-                type="button"
-                onClick={() => setShowStationModal(false)}
-                className="text-sm font-semibold text-slate-500"
-              >
-                Close
-              </button>
-            </div>
-            <p className="text-xs text-slate-600">
-              Paste <strong>Name + Station</strong> (from dashboard scraper) or{" "}
-              <strong>Username + Station</strong> (2 or 3 columns). Blank rows are skipped,{" "}
-              <code>P</code> / <code>(Left)</code> suffixes are restored automatically when known,
-              and updates save to <code>new_station</code>.
-            </p>
-            <textarea
-              rows={6}
-              value={stationPasteText}
-              onChange={(e) => setStationPasteText(e.target.value)}
-              placeholder={"Jane Picker\tST01\nTEST002\t\tST02 (Left)"}
-              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
-            />
-            {stationDiffPreview && (
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-slate-700">
-                  Moved:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "moved").length} · Initial:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "initial").length} · Unchanged:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
-                  skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
-                </div>
-                {stationDiffPreview.parsed.unmatchedNames.length > 0 && (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
-                    <strong>Unmatched names ({stationDiffPreview.parsed.unmatchedNames.length}):</strong>{" "}
-                    {stationDiffPreview.parsed.unmatchedNames.join(", ")}
-                  </div>
-                )}
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={handleApplyStationPaste}
-                    className="min-h-[42px] rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white"
-                  >
-                    Apply station updates
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        <UpdateStationsModal
+          pasteText={stationPasteText}
+          onPasteTextChange={setStationPasteText}
+          diffPreview={stationDiffPreview}
+          saving={saving}
+          onApply={handleApplyStationPaste}
+          onClose={() => setShowStationModal(false)}
+        />
       )}
 
       {/* Station Change History Tonight Modal */}

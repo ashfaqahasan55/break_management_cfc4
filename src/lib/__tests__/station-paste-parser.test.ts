@@ -109,4 +109,64 @@ describe("station-paste-parser (Google Sheet 3-column format)", () => {
     });
     expect(parsed.unmatchedNames).toEqual(["Unknown Person"]);
   });
+
+  it("parses exported dashboard TSV with blank column and filters by Area when chamberName is provided", () => {
+    const tsv = [
+      "User name\tZone activity\tZone inactivity\tStation\tStatus\tDuration\tUPH\tAvg. pick time\tUnits completed\t\tArea",
+      "Birendra Nepali\t21773.73\t2871.36\tAZ02B33\tActive\t6875.46\t644.6483016945234\t6.33\t3899\t\tAmbient pick",
+      "Peter Brinkman\t18975.47\t5669.62\tAZ01B34\tActive\t1378.94\t580.9185091465733\t7.66\t3062\t\tAmbient pick",
+      "Chill Picker\t1000\t200\tCZ01B10\tActive\t500\t400\t8.0\t500\t\tChill pick",
+      "No Station\t1000\t200\t\tActive\t500\t400\t8.0\t500\t\tAmbient pick",
+    ].join("\n");
+
+    const parsed = parseGoogleSheetStations(tsv, {
+      members: [
+        { username: "B.NEPALI", displayName: "Birendra Nepali" },
+        { username: "P.BRINKMAN", displayName: "Peter Brinkman" },
+      ],
+      decoratedByBase: new Map([["AZ02B33", "AZ02B33 (Left)"]]),
+      chamberName: "Ambient",
+    });
+
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows[0]).toMatchObject({
+      username: "B.NEPALI",
+      station: "AZ02B33 (Left)",
+      baseStation: "AZ02B33",
+    });
+    expect(parsed.rows[1]).toMatchObject({
+      username: "P.BRINKMAN",
+      station: "AZ01B34",
+      baseStation: "AZ01B34",
+    });
+    expect(parsed.skippedOtherArea).toBe(1);
+    expect(parsed.skippedBlankStations).toEqual(["No Station"]);
+    expect(parsed.unmatchedNames).toHaveLength(0);
+    expect(parsed.invalidLines).toHaveLength(0);
+  });
+
+  it("parses exported CSV with UTF-8 BOM, quoted fields, and reordered columns", () => {
+    const csv = [
+      '\uFEFFStation,"User name",Status,Units completed,,Area',
+      'AZ02B50,"Thapa Pun, Saru",Active,"3,439",,Ambient pick',
+      'AZ02B48,"Sunday Olusegun",Active,967,,Ambient pick',
+    ].join("\r\n");
+
+    const parsed = parseGoogleSheetStations(csv, {
+      members: [
+        { username: "S.THAPA", displayName: "Thapa Pun, Saru" },
+        { username: "S.OLUSEGUN", displayName: "Sunday Olusegun" },
+      ],
+    });
+
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows[0]).toMatchObject({
+      username: "S.THAPA",
+      station: "AZ02B50",
+    });
+    expect(parsed.rows[1]).toMatchObject({
+      username: "S.OLUSEGUN",
+      station: "AZ02B48",
+    });
+  });
 });

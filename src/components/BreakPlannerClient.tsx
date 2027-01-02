@@ -35,6 +35,7 @@ import { getChamberTheme } from "@/lib/chamber-theme";
 import { compareStrings } from "@/lib/sort-utils";
 import { BreakHistoryPanel } from "./BreakHistoryPanel";
 import { StaffBreakHistoryModal } from "./StaffBreakHistoryModal";
+import { UpdateStationsModal } from "./UpdateStationsModal";
 import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import {
   allocateBreaks,
@@ -768,6 +769,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         displayName: m.employee.display_name,
       })),
       decoratedByBase,
+      chamberName: selectedChamber?.name ?? null,
     });
     const currentMap = new Map<string, string | null>();
     for (const m of members) {
@@ -775,7 +777,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
     }
     const diff = computeStationDiff(parsed.rows, currentMap);
     return { parsed, diff };
-  }, [stationPasteText, members]);
+  }, [stationPasteText, members, selectedChamber?.name]);
 
   async function handleApplyStationPaste() {
     if (!shift || !stationDiffPreview) return;
@@ -3348,60 +3350,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       )}
 
       {showStationModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-900">Update Stations (Paste)</h2>
-              <button
-                type="button"
-                onClick={() => setShowStationModal(false)}
-                className="text-sm font-semibold text-slate-500"
-              >
-                Close
-              </button>
-            </div>
-            <p className="text-xs text-slate-600">
-              Paste <strong>Name + Station</strong> (from dashboard scraper) or{" "}
-              <strong>Username + Station</strong> (2 or 3 columns). Blank rows are skipped,{" "}
-              <code>P</code> / <code>(Left)</code> suffixes are restored automatically when known,
-              and updates save to <code>new_station</code> on both Break Planner and Live Board.
-            </p>
-            <textarea
-              rows={6}
-              value={stationPasteText}
-              onChange={(e) => setStationPasteText(e.target.value)}
-              placeholder={"Jane Picker\tST01\nTEST002\t\tST02 (Left)"}
-              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs"
-            />
-            {stationDiffPreview && (
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-slate-700">
-                  Moved:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "moved").length} · Initial:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "initial").length} · Unchanged:{" "}
-                  {stationDiffPreview.diff.filter((d) => d.kind === "unchanged").length} · Blank
-                  skipped: {stationDiffPreview.parsed.skippedBlankStations.length}
-                </div>
-                {stationDiffPreview.parsed.unmatchedNames.length > 0 && (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-900">
-                    <strong>Unmatched names ({stationDiffPreview.parsed.unmatchedNames.length}):</strong>{" "}
-                    {stationDiffPreview.parsed.unmatchedNames.join(", ")}
-                  </div>
-                )}
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={handleApplyStationPaste}
-                    className="min-h-[42px] rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white"
-                  >
-                    Apply station updates
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        <UpdateStationsModal
+          descriptionSuffix=" on both Break Planner and Live Board."
+          pasteText={stationPasteText}
+          onPasteTextChange={setStationPasteText}
+          diffPreview={stationDiffPreview}
+          saving={saving}
+          onApply={handleApplyStationPaste}
+          onClose={() => setShowStationModal(false)}
+        />
       )}
 
       {historyModalMember && (

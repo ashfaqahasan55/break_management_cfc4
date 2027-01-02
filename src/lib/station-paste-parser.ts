@@ -20,11 +20,13 @@ export interface StationPasteMemberRef {
 export interface StationPasteOptions {
   members?: StationPasteMemberRef[];
   decoratedByBase?: Map<string, string>;
+  chamberName?: string | null;
 }
 
 export interface StationPasteResult {
   rows: ParsedStationRow[];
   skippedBlankStations: string[];
+  skippedOtherArea: number;
   unmatchedNames: string[];
   invalidLines: { lineNumber: number; raw: string }[];
 }
@@ -96,7 +98,64 @@ function looksLikeStationCode(token: string): boolean {
 }
 
 /**
- * Parses either:
+ * Splits a single line by delimiter (tab or comma), respecting RFC-4180 quotes
+ * for CSV fields such as `"Last, First"` and preserving empty columns.
+ */
+function splitDelimitedLine(line: string, delimiter: "\t" | ","): string[] {
+  if (delimiter === "\t") {
+    return line.split("\t").map((c) => c.trim().replace(/^"(.*)"$/, "$1").trim());
+  }
+  const cols: string[] = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      cols.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current.trim());
+  return cols;
+}
+
+/**
+ * Normalizes a header cell label for matching exported CSV / spreadsheet columns.
+ */
+function normalizeHeaderLabel(label: string): string {
+  return label.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+const USER_HEADER_NAMES = new Set([
+  "user name",
+  "username",
+  "name",
+  "user",
+  "staff",
+  "picker",
+  "employee",
+]);
+const STATION_HEADER_NAMES = new Set([
+  "station",
+  "new station",
+  "current station",
+]);
+const AREA_HEADER_NAMES = new Set(["area", "chamber", "zone"]);
+
+/**
+ * Parses any of:
+ * - Exported CSV/TSV table with a header row containing `User name` and `Station`
+ *   (e.g. `User name, Zone activity, Zone inactivity, Station, Status, Duration, UPH, Avg. pick time, Units completed, , Area`)
  * - Google Sheet 3-column format (`username | note | station`)
  * - 2-column format (`username | station` or `Full Name | station` from dashboard scraper)
  * - Swapped 2-column format (`station | Full Name` or `station | username`)
@@ -104,6 +163,8 @@ function looksLikeStationCode(token: string): boolean {
  * When `options.members` is provided, Full Name rows resolve to the matching `username`.
  * When `options.decoratedByBase` is provided, bare station codes (e.g. `CZ02B04`) restore
  * their known `(Left)` / `P` suffix (e.g. `CZ02B04 (Left)`, `AZ02B10P`).
+ * When `options.chamberName` is provided and an `Area` column is present, rows for a
+ * different area (e.g. `Chill pick` when viewing `Ambient`) are skipped cleanly.
  */
 export function parseGoogleSheetStations(
   text: string,
@@ -111,6 +172,7 @@ export function parseGoogleSheetStations(
 ): StationPasteResult {
   const rows: ParsedStationRow[] = [];
   const skippedBlankStations: string[] = [];
+  let skippedOtherArea = 0;
   const unmatchedNames: string[] = [];
   const invalidLines: { lineNumber: number; raw: string }[] = [];
 
@@ -125,35 +187,82 @@ export function parseGoogleSheetStations(
   }
 
   const decoratedByBase = options?.decoratedByBase;
-  const lines = text.split(/\r?\n/);
+  const chamberFilter = options?.chamberName?.trim().toLowerCase() || null;
+
+  // Strip optional UTF-8 BOM from Excel/web CSV exports
+  const cleanedText = text.replace(/^\uFEFF/, "");
+  const lines = cleanedText.split(/\r?\n/);
+
+  // Detect header-based CSV/TSV export (e.g. internal dashboard export button)
+  let headerLineIndex = -1;
+  let headerDelimiter: "\t" | "," = ",";
+  let userColIndex = -1;
+  let stationColIndex = -1;
+  let areaColIndex = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     if (!rawLine.trim()) continue;
+    const delimiter: "\t" | "," = rawLine.includes("\t") ? "\t" : ",";
+    const cols = splitDelimitedLine(rawLine, delimiter);
+    const normalized = cols.map(normalizeHeaderLabel);
+    const uIdx = normalized.findIndex((h) => USER_HEADER_NAMES.has(h));
+    const sIdx = normalized.findIndex((h) => STATION_HEADER_NAMES.has(h));
+    if (uIdx !== -1 && sIdx !== -1 && cols.length >= 2) {
+      headerLineIndex = i;
+      headerDelimiter = delimiter;
+      userColIndex = uIdx;
+      stationColIndex = sIdx;
+      areaColIndex = normalized.findIndex((h) => AREA_HEADER_NAMES.has(h));
+    }
+    // Only inspect the first non-empty line as a potential header
+    break;
+  }
 
-    // Preserve empty columns when tab-separated (critical for blank col 1 or col 2!)
-    const cols = rawLine.includes("\t")
-      ? rawLine.split("\t").map((c) => c.trim())
-      : rawLine.split(",").map((c) => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    if (i === headerLineIndex) continue;
+    const rawLine = lines[i];
+    if (!rawLine.trim()) continue;
 
-    let rawIdentifier = cols[0] ?? "";
+    let rawIdentifier = "";
     let note: string | null = null;
     let rawStation = "";
 
-    if (cols.length >= 3) {
-      note = cols[1] || null;
-      rawStation = cols.slice(2).find((c) => c.length > 0) ?? "";
-    } else if (cols.length === 2) {
-      // Auto-detect swapped `Station | Name` paste
-      if (looksLikeStationCode(cols[0]) && !looksLikeStationCode(cols[1])) {
-        rawStation = cols[0] ?? "";
-        rawIdentifier = cols[1] ?? "";
-      } else {
-        rawStation = cols[1] ?? "";
+    if (headerLineIndex !== -1) {
+      const cols = splitDelimitedLine(rawLine, headerDelimiter);
+      rawIdentifier = cols[userColIndex] ?? "";
+      rawStation = cols[stationColIndex] ?? "";
+
+      // Skip rows from a different area/chamber when the CSV includes an Area column
+      if (areaColIndex !== -1 && chamberFilter) {
+        const areaVal = (cols[areaColIndex] ?? "").trim().toLowerCase();
+        if (areaVal && !areaVal.includes(chamberFilter)) {
+          skippedOtherArea++;
+          continue;
+        }
       }
     } else {
-      invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
-      continue;
+      // Preserve empty columns when tab-separated (critical for blank col 1 or col 2!)
+      const delimiter: "\t" | "," = rawLine.includes("\t") ? "\t" : ",";
+      const cols = splitDelimitedLine(rawLine, delimiter);
+
+      rawIdentifier = cols[0] ?? "";
+
+      if (cols.length >= 3) {
+        note = cols[1] || null;
+        rawStation = cols.slice(2).find((c) => c.length > 0) ?? "";
+      } else if (cols.length === 2) {
+        // Auto-detect swapped `Station | Name` paste
+        if (looksLikeStationCode(cols[0]) && !looksLikeStationCode(cols[1])) {
+          rawStation = cols[0] ?? "";
+          rawIdentifier = cols[1] ?? "";
+        } else {
+          rawStation = cols[1] ?? "";
+        }
+      } else {
+        invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
+        continue;
+      }
     }
 
     // Empty identifier means unmanned station -> skip cleanly
@@ -162,18 +271,12 @@ export function parseGoogleSheetStations(
       continue;
     }
 
-    // Skip obvious header rows
-    const idLower = rawIdentifier.toLowerCase();
-    if (
-      (idLower === "name" || idLower === "username" || idLower === "user" || idLower === "staff") &&
-      (rawStation.toLowerCase() === "station" ||
-        rawStation.toLowerCase() === "new station" ||
-        rawStation.toLowerCase() === "current station")
-    ) {
-      continue;
-    }
-
+    // Empty station in header-based CSV export -> skip cleanly
     if (!rawStation) {
+      if (headerLineIndex !== -1) {
+        skippedBlankStations.push(rawIdentifier);
+        continue;
+      }
       invalidLines.push({ lineNumber: i + 1, raw: rawLine.trim() });
       continue;
     }
@@ -225,7 +328,7 @@ export function parseGoogleSheetStations(
     });
   }
 
-  return { rows, skippedBlankStations, unmatchedNames, invalidLines };
+  return { rows, skippedBlankStations, skippedOtherArea, unmatchedNames, invalidLines };
 }
 
 /**
