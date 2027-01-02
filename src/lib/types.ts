@@ -91,4 +91,33 @@ export interface ShiftMemberWithEmployee extends ShiftMember {
   employee: Employee;
 }
 
+export interface Station {
+  id: string;
+  chamber_id: string;
+  station_code: string;
+  base_code: string;
+  aisle: string;
+  station_number: number;
+  side: "left" | "right" | null;
+  is_platform: boolean;
+  status: string;
+  note: string | null;
+  scanner_type: string | null;
+  layout_column?: "left" | "right" | null;
+  layout_order?: number | null;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+export interface ChamberFloorConfig {
+  /** 'desc' = higher numbers at the top (default bird's-eye view), 'asc' = lower numbers at the top */
+  order_direction: "desc" | "asc";
+  /** If true, Odds are placed on the left and Evens on the right */
+  swap_columns: boolean;
+  /** Optional explicit aisle ordering left-to-right, e.g. ['02', '01'] */
+  aisle_order?: string[];
+  /** Optional per-aisle column swap overrides, e.g. { '02': true } */
+  aisle_swap_columns?: Record<string, boolean>;
+}
+
 export type ScanOutcome = "success" | "duplicate" | "unknown" | "invalid";
