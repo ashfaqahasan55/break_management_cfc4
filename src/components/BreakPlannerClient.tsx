@@ -36,6 +36,8 @@ import { compareStrings } from "@/lib/sort-utils";
 import { BreakHistoryPanel } from "./BreakHistoryPanel";
 import { StaffBreakHistoryModal } from "./StaffBreakHistoryModal";
 import { UpdateStationsModal } from "./UpdateStationsModal";
+import { ActionHistoryBar, UndoToast } from "./ActionHistoryBar";
+import { useActionHistory } from "./useActionHistory";
 import { useSyncChamberTheme } from "./ChamberThemeProvider";
 import {
   allocateBreaks,
@@ -249,37 +251,53 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   const [showSwapsModal, setShowSwapsModal] = useState(false);
   const [showAllSwapCandidates, setShowAllSwapCandidates] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
-  const [undoToast, setUndoToast] = useState<{ label: string; undo: () => Promise<void> } | null>(null);
-  const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
 
-  function pushPlannerUndo(label: string, undo: () => Promise<void>) {
-    setUndoToast({ label, undo });
-    setUndoSecondsLeft(10);
-  }
-
-  useEffect(() => {
-    if (undoSecondsLeft <= 0) return;
-    const t = setTimeout(() => setUndoSecondsLeft((s) => Math.max(0, s - 1)), 1000);
-    return () => clearTimeout(t);
-  }, [undoSecondsLeft]);
-
-  async function handlePlannerUndo() {
-    if (!undoToast) return;
+  // Multi-step Undo/Redo history for planner edits + 10s floating toast
+  const loadPlannerRef = useRef<() => Promise<void>>(async () => {});
+  const canRunPlannerUndo = useCallback(
+    () => (typeof navigator !== "undefined" && !navigator.onLine ? "Offline — cannot undo right now." : null),
+    []
+  );
+  const handleAfterPlannerHistory = useCallback(async () => {
+    await loadPlannerRef.current();
+  }, []);
+  const handlePlannerHistoryStatus = useCallback((msg: string) => {
     setErrorBanner(null);
+    setStatusBanner(msg);
+  }, []);
+  const handlePlannerHistoryError = useCallback((msg: string) => {
     setStatusBanner(null);
-    setSaving(true);
-    try {
-      await undoToast.undo();
-      setStatusBanner(`Undid: ${undoToast.label}`);
-      setUndoToast(null);
-      setUndoSecondsLeft(0);
-      await loadPlannerData(shiftDate, selectedChamberId);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to undo.");
-    } finally {
-      setSaving(false);
-    }
-  }
+    setErrorBanner(msg);
+  }, []);
+  const plannerHistory = useActionHistory({
+    maxSize: 20,
+    toastSeconds: 10,
+    canRun: canRunPlannerUndo,
+    onAfterChange: handleAfterPlannerHistory,
+    onStatus: handlePlannerHistoryStatus,
+    onError: handlePlannerHistoryError,
+    setBusy: setSaving,
+    busy: saving,
+  });
+  const pushPlannerUndo = plannerHistory.push;
+
+  const fetchMemberVersions = useCallback(
+    async (ids: string[]): Promise<Map<string, number>> => {
+      const uniqueIds = Array.from(new Set(ids));
+      const map = new Map<string, number>();
+      if (uniqueIds.length === 0) return map;
+      const { data, error } = await supabase
+        .from("shift_members")
+        .select("id, version")
+        .in("id", uniqueIds);
+      if (error) throw new Error(error.message);
+      for (const row of (data ?? []) as { id: string; version: number }[]) {
+        map.set(row.id, row.version);
+      }
+      return map;
+    },
+    [supabase]
+  );
 
   // Rules form states
   const [prefEmpId, setPrefEmpId] = useState("");
@@ -467,6 +485,7 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
   );
 
   useEffect(() => {
+    loadPlannerRef.current = () => loadPlannerData(shiftDate, selectedChamberId);
     setPreviewPlan(null);
     setSelectedSwapIds([]);
     loadPlannerData(shiftDate, selectedChamberId, { silent: false });
@@ -1030,36 +1049,50 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       setStatusBanner(`${label}.`);
 
       if ((breaks.includes(1) && prevFirst) || (breaks.includes(2) && prevSecond)) {
-        pushPlannerUndo(label, async () => {
-          let expectedVersion = member.version;
-          if (breaks.includes(1) && prevFirst) {
-            const { error: undoErr } = await supabase.rpc("override_assignment", {
-              p_shift_member_id: member.id,
-              p_expected_version: expectedVersion,
-              p_break_no: 1,
-              p_slot_id: prevFirst.slot_id,
-              p_minutes: prevFirst.minutes,
-              p_source: prevFirst.source,
-              p_reason: "Undo clear break 1",
-              p_request_id: makeRequestId("undo_clear_b1"),
-            });
-            if (undoErr) throw new Error(undoErr.message);
-            expectedVersion += 1;
+        pushPlannerUndo(
+          label,
+          async () => {
+            const versions = await fetchMemberVersions([member.id]);
+            let expectedVersion = versions.get(member.id) ?? member.version;
+            if (breaks.includes(1) && prevFirst) {
+              const { error: undoErr } = await supabase.rpc("override_assignment", {
+                p_shift_member_id: member.id,
+                p_expected_version: expectedVersion,
+                p_break_no: 1,
+                p_slot_id: prevFirst.slot_id,
+                p_minutes: prevFirst.minutes,
+                p_source: prevFirst.source,
+                p_reason: "Undo clear break 1",
+                p_request_id: makeRequestId("undo_clear_b1"),
+              });
+              if (undoErr) throw new Error(undoErr.message);
+              expectedVersion += 1;
+            }
+            if (breaks.includes(2) && prevSecond) {
+              const { error: undoErr } = await supabase.rpc("override_assignment", {
+                p_shift_member_id: member.id,
+                p_expected_version: expectedVersion,
+                p_break_no: 2,
+                p_slot_id: prevSecond.slot_id,
+                p_minutes: prevSecond.minutes,
+                p_source: prevSecond.source,
+                p_reason: "Undo clear break 2",
+                p_request_id: makeRequestId("undo_clear_b2"),
+              });
+              if (undoErr) throw new Error(undoErr.message);
+            }
+          },
+          async () => {
+            for (const b of breaks) {
+              const { error: delErr } = await supabase
+                .from("assignments")
+                .delete()
+                .eq("shift_member_id", member.id)
+                .eq("break_no", b);
+              if (delErr) throw new Error(delErr.message);
+            }
           }
-          if (breaks.includes(2) && prevSecond) {
-            const { error: undoErr } = await supabase.rpc("override_assignment", {
-              p_shift_member_id: member.id,
-              p_expected_version: expectedVersion,
-              p_break_no: 2,
-              p_slot_id: prevSecond.slot_id,
-              p_minutes: prevSecond.minutes,
-              p_source: prevSecond.source,
-              p_reason: "Undo clear break 2",
-              p_request_id: makeRequestId("undo_clear_b2"),
-            });
-            if (undoErr) throw new Error(undoErr.message);
-          }
-        });
+        );
       }
 
       await loadPlannerData(shiftDate, selectedChamberId);
@@ -1280,14 +1313,16 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       if (res.status === "conflict") {
         setErrorBanner(res.message ?? "Updated on another device. Refreshing…");
       } else {
+        const targetMinutes = minutes ?? (member.shift_type.toLowerCase() === "10pm" ? 50 : slot.minutes);
         setStatusBanner(`Updated ${member.employee.username} break ${breakNo} to ${formatLondonTime(slot.starts_at)}.`);
         pushPlannerUndo(
           `${member.employee.username} B${breakNo} → ${formatLondonTime(slot.starts_at)}`,
           async () => {
             if (prevAsgn) {
+              const versions = await fetchMemberVersions([member.id]);
               const { error: undoErr } = await supabase.rpc("override_assignment", {
                 p_shift_member_id: member.id,
-                p_expected_version: member.version + 1,
+                p_expected_version: versions.get(member.id) ?? member.version + 1,
                 p_break_no: breakNo,
                 p_slot_id: prevAsgn.slot_id,
                 p_minutes: prevAsgn.minutes,
@@ -1304,6 +1339,20 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
                 .eq("break_no", breakNo);
               if (delErr) throw new Error(delErr.message);
             }
+          },
+          async () => {
+            const versions = await fetchMemberVersions([member.id]);
+            const { error: redoErr } = await supabase.rpc("override_assignment", {
+              p_shift_member_id: member.id,
+              p_expected_version: versions.get(member.id) ?? member.version,
+              p_break_no: breakNo,
+              p_slot_id: slot.id,
+              p_minutes: targetMinutes,
+              p_source: "manual",
+              p_reason: `Redo override to ${formatLondonTime(slot.starts_at)}`,
+              p_request_id: makeRequestId("redo_override"),
+            });
+            if (redoErr) throw new Error(redoErr.message);
           }
         );
       }
@@ -1534,14 +1583,34 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
         setStatusBanner(`Swapped breaks for ${selected.length} staff in one transaction.`);
         setSelectedSwapIds([]);
         if (reverseSwaps.length >= 2) {
-          pushPlannerUndo(undoLabel, async () => {
-            const { error: undoErr } = await supabase.rpc("swap_assignments", {
-              p_swaps: reverseSwaps,
-              p_reason: `Undo: ${undoLabel}`,
-              p_request_id: makeRequestId("undo_swap"),
-            });
-            if (undoErr) throw new Error(undoErr.message);
-          });
+          const forwardSwaps = swaps.map((s) => ({ ...s }));
+          pushPlannerUndo(
+            undoLabel,
+            async () => {
+              const versions = await fetchMemberVersions(reverseSwaps.map((s) => s.shift_member_id));
+              const { error: undoErr } = await supabase.rpc("swap_assignments", {
+                p_swaps: reverseSwaps.map((s) => ({
+                  ...s,
+                  expected_version: versions.get(s.shift_member_id) ?? s.expected_version,
+                })),
+                p_reason: `Undo: ${undoLabel}`,
+                p_request_id: makeRequestId("undo_swap"),
+              });
+              if (undoErr) throw new Error(undoErr.message);
+            },
+            async () => {
+              const versions = await fetchMemberVersions(forwardSwaps.map((s) => s.shift_member_id));
+              const { error: redoErr } = await supabase.rpc("swap_assignments", {
+                p_swaps: forwardSwaps.map((s) => ({
+                  ...s,
+                  expected_version: versions.get(s.shift_member_id) ?? s.expected_version,
+                })),
+                p_reason: `Redo: ${undoLabel}`,
+                p_request_id: makeRequestId("redo_swap"),
+              });
+              if (redoErr) throw new Error(redoErr.message);
+            }
+          );
         }
       }
       await loadPlannerData(shiftDate, selectedChamberId);
@@ -1884,7 +1953,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
           })}
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <ActionHistoryBar
+            past={plannerHistory.past}
+            future={plannerHistory.future}
+            disabled={saving}
+            onUndo={plannerHistory.undo}
+            onRedo={plannerHistory.redo}
+            onUndoTo={plannerHistory.undoTo}
+          />
           <button
             type="button"
             onClick={() => setActiveTab("plan")}
@@ -3278,27 +3355,15 @@ function doesPreferenceMatch(pref: QuickPrefValue, pos: SlotPosition | null): bo
       )}
 
       {/* 10-second Floating Undo Toast */}
-      {undoSecondsLeft > 0 && undoToast && (
-        <div className="no-print fixed bottom-5 right-5 z-50 flex items-center gap-4 rounded-2xl border border-slate-700 bg-slate-900 px-5 py-3.5 text-sm text-white shadow-2xl">
-          <span className="font-semibold">{undoToast.label}</span>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handlePlannerUndo}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
-          >
-            <RotateCcw className="h-4 w-4" />
-            <span>Undo ({undoSecondsLeft}s)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setUndoSecondsLeft(0)}
-            className="rounded-lg p-1.5 text-base text-slate-400 hover:bg-slate-800 hover:text-white"
-            aria-label="Dismiss undo"
-          >
-            ✕
-          </button>
-        </div>
+      {plannerHistory.latest && (
+        <UndoToast
+          label={plannerHistory.latest.label}
+          secondsLeft={plannerHistory.toastSecondsLeft}
+          disabled={saving}
+          onUndo={plannerHistory.undo}
+          onDismiss={plannerHistory.dismissToast}
+          moreCount={Math.max(0, plannerHistory.past.length - 1)}
+        />
       )}
 
       {showQrModal && (

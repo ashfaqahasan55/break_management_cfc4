@@ -55,6 +55,8 @@ import {
 } from "@/lib/station-paste-parser";
 import { parseBulkScanUsernames } from "@/lib/bulk-scan-parser";
 import { UpdateStationsModal } from "./UpdateStationsModal";
+import { ActionHistoryBar, UndoToast } from "./ActionHistoryBar";
+import { useActionHistory } from "./useActionHistory";
 import type { Chamber, Employee, Shift, ShiftMember } from "@/lib/types";
 
 interface ExtendedShiftMember extends ShiftMember {
@@ -340,43 +342,34 @@ export function LiveBoardClient({
   const [incomingStation, setIncomingStation] = useState("");
   const [incomingShiftType, setIncomingShiftType] = useState("6pm");
 
-  // Undo stack for recent live actions + 5s floating toast countdown
-  const [undoStack, setUndoStack] = useState<{ label: string; undo: () => Promise<void> }[]>([]);
-  const [undoSecondsLeft, setUndoSecondsLeft] = useState(0);
-
-  function pushUndo(label: string, undo: () => Promise<void>) {
-    setUndoStack((prev) => [{ label, undo }, ...prev].slice(0, 20));
-    setUndoSecondsLeft(10);
-  }
-
-  useEffect(() => {
-    if (undoSecondsLeft <= 0) return;
-    const t = setTimeout(() => setUndoSecondsLeft((s) => Math.max(0, s - 1)), 1000);
-    return () => clearTimeout(t);
-  }, [undoSecondsLeft]);
-
-  async function handleUndoLast() {
-    const top = undoStack[0];
-    if (!top) return;
+  // Multi-step Undo/Redo history for live actions + 10s floating toast countdown
+  const loadDataRef = useRef<() => Promise<void>>(async () => {});
+  const canRunUndo = useCallback(
+    () => (typeof navigator !== "undefined" && !navigator.onLine ? "Offline — cannot undo right now." : null),
+    []
+  );
+  const handleAfterHistoryChange = useCallback(async () => {
+    await loadDataRef.current();
+  }, []);
+  const handleHistoryStatus = useCallback((msg: string) => {
     setErrorBanner(null);
+    setStatusBanner(msg);
+  }, []);
+  const handleHistoryError = useCallback((msg: string) => {
     setStatusBanner(null);
-    if (!navigator.onLine) {
-      setErrorBanner("Offline — cannot undo right now.");
-      return;
-    }
-    setSaving(true);
-    try {
-      await top.undo();
-      setUndoStack((prev) => prev.slice(1));
-      setUndoSecondsLeft(0);
-      setStatusBanner(`Undid: ${top.label}`);
-      await loadData();
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to undo action.");
-    } finally {
-      setSaving(false);
-    }
-  }
+    setErrorBanner(msg);
+  }, []);
+  const actionHistory = useActionHistory({
+    maxSize: 20,
+    toastSeconds: 10,
+    canRun: canRunUndo,
+    onAfterChange: handleAfterHistoryChange,
+    onStatus: handleHistoryStatus,
+    onError: handleHistoryError,
+    setBusy: setSaving,
+    busy: saving,
+  });
+  const pushUndo = actionHistory.push;
 
   // Live clock tick every 30s so Break due / Due back / Late update live
   useEffect(() => {
@@ -650,6 +643,7 @@ export function LiveBoardClient({
   }, [supabase, shiftDate, selectedChamberId]);
 
   useEffect(() => {
+    loadDataRef.current = loadData;
     loadData();
   }, [loadData]);
 
@@ -1306,43 +1300,59 @@ export function LiveBoardClient({
         setStatusBanner(`${member.employee.username}: ${action.replace("_", " ")} saved.`);
         if (action === "started" && breakNo) {
           pushUndo(`${member.employee.username} Start B${breakNo}`, async () => {
-            await supabase
+            const { error: uErr } = await supabase
               .from("assignments")
               .update({ started_at: null })
               .eq("shift_member_id", member.id)
               .eq("break_no", breakNo);
+            if (uErr) throw new Error(uErr.message);
           });
         } else if (action === "back" && breakNo) {
           pushUndo(`${member.employee.username} Back B${breakNo}`, async () => {
-            await supabase
+            const { error: uErr } = await supabase
               .from("assignments")
               .update({ returned_at: null })
               .eq("shift_member_id", member.id)
               .eq("break_no", breakNo);
+            if (uErr) throw new Error(uErr.message);
           });
         } else if (action === "gone_home") {
           pushUndo(`${member.employee.username} Gone home`, async () => {
-            await supabase
+            const { error: uErr } = await supabase
               .from("shift_members")
               .update({ gone_at: null })
               .eq("id", member.id);
+            if (uErr) throw new Error(uErr.message);
           });
         } else if (action === "still_picking" || action === "still_out") {
           const prevSnooze = member.snoozed_until ?? null;
           pushUndo(`${member.employee.username} Snooze`, async () => {
-            await supabase
+            const { error: uErr } = await supabase
               .from("shift_members")
               .update({ snoozed_until: prevSnooze })
               .eq("id", member.id);
+            if (uErr) throw new Error(uErr.message);
           });
         } else if (action === "set_overtime") {
           const prevEnd = member.expected_end_at ?? null;
-          pushUndo(`${member.employee.username} End time`, async () => {
-            await supabase
-              .from("shift_members")
-              .update({ expected_end_at: prevEnd })
-              .eq("id", member.id);
-          });
+          const nextEnd = newEndAt ?? null;
+          pushUndo(
+            `${member.employee.username} End time`,
+            async () => {
+              const { error: uErr } = await supabase
+                .from("shift_members")
+                .update({ expected_end_at: prevEnd })
+                .eq("id", member.id);
+              if (uErr) throw new Error(uErr.message);
+            },
+            async () => {
+              const { error: rErr } = await supabase
+                .from("shift_members")
+                .update({ expected_end_at: nextEnd })
+                .eq("id", member.id);
+              if (rErr) throw new Error(rErr.message);
+            }
+          );
         }
       }
       await loadData();
@@ -1692,7 +1702,7 @@ export function LiveBoardClient({
       if (res.ok > 0) {
         pushUndo(`Bulk ${action} (${items.length})`, async () => {
           const field = action === "started" ? { started_at: null } : { returned_at: null };
-          await Promise.all(
+          const results = await Promise.all(
             items.map((it) =>
               supabase
                 .from("assignments")
@@ -1701,6 +1711,8 @@ export function LiveBoardClient({
                 .eq("break_no", it.break_no)
             )
           );
+          const firstErr = results.find((r) => r.error)?.error;
+          if (firstErr) throw new Error(firstErr.message);
         });
       }
       setSelectedIds([]);
@@ -2019,6 +2031,15 @@ export function LiveBoardClient({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <ActionHistoryBar
+            past={actionHistory.past}
+            future={actionHistory.future}
+            disabled={saving}
+            onUndo={actionHistory.undo}
+            onRedo={actionHistory.redo}
+            onUndoTo={actionHistory.undoTo}
+          />
+
           <input
             type="date"
             aria-label="Shift delivery date"
@@ -3635,27 +3656,15 @@ export function LiveBoardClient({
       )}
 
       {/* 10-second Floating Undo Toast */}
-      {undoSecondsLeft > 0 && undoStack.length > 0 && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-4 rounded-2xl border border-slate-700 bg-slate-900 px-5 py-3.5 text-sm text-white shadow-2xl">
-          <span className="font-semibold">{undoStack[0].label}</span>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleUndoLast}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
-          >
-            <RotateCcw className="h-4 w-4" />
-            <span>Undo ({undoSecondsLeft}s)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setUndoSecondsLeft(0)}
-            className="rounded-lg p-1.5 text-base text-slate-400 hover:bg-slate-800 hover:text-white"
-            aria-label="Dismiss undo"
-          >
-            ✕
-          </button>
-        </div>
+      {actionHistory.latest && (
+        <UndoToast
+          label={actionHistory.latest.label}
+          secondsLeft={actionHistory.toastSecondsLeft}
+          disabled={saving}
+          onUndo={actionHistory.undo}
+          onDismiss={actionHistory.dismissToast}
+          moreCount={Math.max(0, actionHistory.past.length - 1)}
+        />
       )}
 
       {/* Cross-Chamber Scan Modal (person is in the other chamber on tonight's shift) */}

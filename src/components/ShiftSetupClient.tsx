@@ -25,6 +25,11 @@ import {
 import { getChamberTheme } from "@/lib/chamber-theme";
 import { parsePasteInput, normalizeUsername } from "@/lib/paste-parser";
 import {
+  findDuplicateStations,
+  findPasteStationConflicts,
+  findStationOwners,
+} from "@/lib/station-conflicts";
+import {
   allowsImmediateArrivalToggle,
   computeHeadcountSplit,
   formatShiftTypeLabel,
@@ -138,10 +143,12 @@ export function ShiftSetupClient({
   // Roster filters
   const [rosterSearch, setRosterSearch] = useState("");
   const [rosterTypeFilter, setRosterTypeFilter] = useState("all");
+  const [rosterDuplicatesOnly, setRosterDuplicatesOnly] = useState(false);
   const [rosterSort, setRosterSort] = useState<SortState<RosterSortKey>>({
     key: "username",
     dir: "asc",
   });
+  const rosterSectionRef = useRef<HTMLElement | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
   const shiftTypes = useMemo(() => getShiftTypes(shift?.settings), [shift?.settings]);
@@ -318,6 +325,25 @@ export function ShiftSetupClient({
       ? makeCustomShiftTypeKey(customStartTime)
       : defaultShiftType;
 
+  const stationConflicts = useMemo(
+    () =>
+      findDuplicateStations(
+        members.map((m) => ({
+          id: m.id,
+          username: m.employee.username,
+          station: m.station,
+        }))
+      ),
+    [members]
+  );
+
+  // Clear the "Duplicates only" filter automatically once all conflicts are resolved
+  useEffect(() => {
+    if (rosterDuplicatesOnly && stationConflicts.conflicts.length === 0) {
+      setRosterDuplicatesOnly(false);
+    }
+  }, [rosterDuplicatesOnly, stationConflicts.conflicts.length]);
+
   const pastePreview = useMemo(() => {
     if (!pasteText.trim()) return null;
     return parsePasteInput({
@@ -330,6 +356,14 @@ export function ShiftSetupClient({
     });
   }, [pasteText, effectiveDefaultShiftType, existingUsernames, onShiftUsernames, autoCreateEmployees, shift?.settings]);
 
+  const pasteStationConflicts = useMemo(() => {
+    if (!pastePreview) return new Map<number, string[]>();
+    return findPasteStationConflicts(
+      pastePreview.rows,
+      stationConflicts.membersByBaseStation
+    );
+  }, [pastePreview, stationConflicts.membersByBaseStation]);
+
   function handleRosterSort(key: RosterSortKey, defaultDir: SortDirection = "asc") {
     setRosterSort((prev) => toggleSort(prev, key, defaultDir));
   }
@@ -337,6 +371,9 @@ export function ShiftSetupClient({
   const filteredMembers = useMemo(() => {
     const q = rosterSearch.trim().toLowerCase();
     const list = members.filter((m) => {
+      if (rosterDuplicatesOnly && !stationConflicts.byMemberId.has(m.id)) {
+        return false;
+      }
       if (rosterTypeFilter !== "all" && m.shift_type.toLowerCase() !== rosterTypeFilter) {
         return false;
       }
@@ -378,7 +415,7 @@ export function ShiftSetupClient({
       }
       return cmp !== 0 ? cmp : compareStrings(a.employee.username, b.employee.username, "asc");
     });
-  }, [members, rosterSearch, rosterTypeFilter, rosterSort]);
+  }, [members, rosterSearch, rosterTypeFilter, rosterDuplicatesOnly, stationConflicts.byMemberId, rosterSort]);
 
   function recordScanFeedback(username: string, outcome: ScanOutcome, message: string) {
     const entry: RecentScanEntry = {
@@ -477,13 +514,24 @@ export function ShiftSetupClient({
             [...prev, res.employee!].sort((a, b) => a.username.localeCompare(b.username))
           );
         }
+        const existingOwners =
+          targetChamberId === selectedChamberId
+            ? findStationOwners(stationConflicts.membersByBaseStation, cleanedStation).filter(
+                (o) => o.username.toUpperCase() !== cleaned.toUpperCase()
+              )
+            : [];
+        const duplicateStationNote =
+          existingOwners.length > 0
+            ? ` ⚠ Same station as ${existingOwners.map((o) => o.username).join(", ")} — edit below to resolve.`
+            : "";
         const chamberNote =
           targetChamber && targetChamberId !== selectedChamberId
             ? ` in ${targetChamber.name}`
             : "";
-        const msg = res.created_employee
-          ? `Added ${cleaned}${chamberNote} (new profile created).`
-          : `Added ${cleaned}${chamberNote}.`;
+        const msg =
+          (res.created_employee
+            ? `Added ${cleaned}${chamberNote} (new profile created).`
+            : `Added ${cleaned}${chamberNote}.`) + duplicateStationNote;
         if (options.source === "scan") {
           recordScanFeedback(cleaned, "success", msg);
         } else {
@@ -546,6 +594,16 @@ export function ShiftSetupClient({
   const computedManualStation = useMemo(
     () => buildStationCode(manualStationNum, isChillSelected, scanAisle),
     [manualStationNum, isChillSelected, scanAisle]
+  );
+
+  const scanStationOwners = useMemo(
+    () => findStationOwners(stationConflicts.membersByBaseStation, computedScanStation),
+    [stationConflicts.membersByBaseStation, computedScanStation]
+  );
+
+  const manualStationOwners = useMemo(
+    () => findStationOwners(stationConflicts.membersByBaseStation, computedManualStation),
+    [stationConflicts.membersByBaseStation, computedManualStation]
   );
 
   async function handleScanSubmit(rawInput?: string) {
@@ -1181,6 +1239,63 @@ on conflict do nothing;`}
         </div>
       )}
 
+      {/* Persistent duplicate station warning (stays until manager assigns different stations) */}
+      {stationConflicts.conflicts.length > 0 && (
+        <div
+          role="alert"
+          className="no-print rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-sm text-amber-950 shadow-sm"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              <div>
+                <div className="font-bold">
+                  Duplicate station{stationConflicts.conflicts.length > 1 ? "s" : ""} assigned (
+                  {stationConflicts.conflicts.length})
+                </div>
+                <p className="text-xs text-amber-900">
+                  More than one person is on the same station. You can leave it for now, and this
+                  flag will stay until both are given different stations.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setRosterSearch("");
+                setRosterTypeFilter("all");
+                setRosterDuplicatesOnly((v) => !v);
+                rosterSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+              className="min-h-[34px] shrink-0 rounded-lg border border-amber-500 bg-white px-3 text-xs font-semibold text-amber-950 hover:bg-amber-100"
+            >
+              {rosterDuplicatesOnly ? "Show all roster" : "Filter duplicates"}
+            </button>
+          </div>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            {stationConflicts.conflicts.map((conflict) => (
+              <button
+                key={conflict.baseStation}
+                type="button"
+                onClick={() => {
+                  setRosterDuplicatesOnly(false);
+                  setRosterTypeFilter("all");
+                  setRosterSearch(conflict.baseStation);
+                  rosterSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100"
+                title={`Click to filter roster to ${conflict.baseStation}`}
+              >
+                <span className="font-mono font-bold text-amber-900">{conflict.baseStation}</span>
+                <span className="text-amber-700">
+                  ({conflict.members.map((m) => m.username).join(", ")})
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Entry Panel (Scan / Paste / Manual) */}
       <section className="no-print rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
@@ -1314,10 +1429,22 @@ on conflict do nothing;`}
                   />
                 </label>
 
-                <div className="flex min-h-[42px] items-center">
-                  <span className="rounded-lg bg-indigo-100 px-2.5 py-1.5 font-mono text-xs font-bold text-indigo-900">
+                <div className="flex min-h-[42px] flex-wrap items-center gap-2">
+                  <span
+                    className={`rounded-lg px-2.5 py-1.5 font-mono text-xs font-bold ${
+                      scanStationOwners.length > 0
+                        ? "bg-amber-100 text-amber-950 ring-1 ring-amber-400"
+                        : "bg-indigo-100 text-indigo-900"
+                    }`}
+                  >
                     {computedScanStation ?? "No station set"}
                   </span>
+                  {scanStationOwners.length > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-950">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                      Already assigned to {scanStationOwners.map((o) => o.username).join(", ")}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -1457,6 +1584,12 @@ on conflict do nothing;`}
                         Unknown: {pastePreview.counts.unknownBlocked}
                       </span>
                     )}
+                    {pasteStationConflicts.size > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-amber-900 ring-1 ring-amber-400">
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                        Shared station: {pasteStationConflicts.size}
+                      </span>
+                    )}
                     {pastePreview.counts.invalid > 0 && (
                       <span className="rounded-full bg-red-100 px-2.5 py-1 text-red-800">
                         Invalid: {pastePreview.counts.invalid}
@@ -1508,15 +1641,31 @@ on conflict do nothing;`}
                         const isStandardFullFinish =
                           row.finishTime === "06:00" ||
                           (row.shiftType.toLowerCase() === "infill" && row.finishTime === "04:30");
+                        const stationConflictUsers = pasteStationConflicts.get(row.lineNumber);
                         return (
-                        <tr key={`${row.lineNumber}-${row.username}`}>
+                        <tr
+                          key={`${row.lineNumber}-${row.username}`}
+                          className={stationConflictUsers ? "bg-amber-50/80" : undefined}
+                        >
                           <td className="px-3 py-1.5 font-mono font-semibold">{row.username}</td>
                           <td className="px-3 py-1.5">
-                            <span className="font-mono text-indigo-700 font-semibold">{row.station ?? "—"}</span>
+                            <span
+                              className={`font-mono font-semibold ${
+                                stationConflictUsers ? "text-amber-900" : "text-indigo-700"
+                              }`}
+                            >
+                              {row.station ?? "—"}
+                            </span>
                             {chamberMismatch && (
                               <span className="ml-1.5 inline-flex rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
                                 → {stationChamber}
                               </span>
+                            )}
+                            {stationConflictUsers && (
+                              <div className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-amber-900">
+                                <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600" />
+                                <span>Same as {stationConflictUsers.join(", ")}</span>
+                              </div>
                             )}
                           </td>
                           <td className="px-3 py-1.5">
@@ -1619,10 +1768,22 @@ on conflict do nothing;`}
                 />
               </label>
 
-              <div className="flex min-h-[42px] items-center">
-                <span className="rounded-lg bg-indigo-100 px-2.5 py-1.5 font-mono text-xs font-bold text-indigo-900">
+              <div className="flex min-h-[42px] flex-wrap items-center gap-2">
+                <span
+                  className={`rounded-lg px-2.5 py-1.5 font-mono text-xs font-bold ${
+                    manualStationOwners.length > 0
+                      ? "bg-amber-100 text-amber-950 ring-1 ring-amber-400"
+                      : "bg-indigo-100 text-indigo-900"
+                  }`}
+                >
                   {computedManualStation ?? "No station set"}
                 </span>
+                {manualStationOwners.length > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-950">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                    Already assigned to {manualStationOwners.map((o) => o.username).join(", ")}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1668,7 +1829,10 @@ on conflict do nothing;`}
       </section>
 
       {/* Roster table */}
-      <section className="print:hidden rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+      <section
+        ref={rosterSectionRef}
+        className="print:hidden rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <h2 className="text-base font-bold text-slate-900">
             {selectedChamber?.name ?? ""} Roster ({filteredMembers.length})
@@ -1716,6 +1880,21 @@ on conflict do nothing;`}
               <option value="finishes:asc">Sort: Finish time</option>
             </select>
 
+            {stationConflicts.conflicts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setRosterDuplicatesOnly((v) => !v)}
+                className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition ${
+                  rosterDuplicatesOnly
+                    ? "border-amber-500 bg-amber-500 text-white"
+                    : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                }`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                <span>Duplicates ({stationConflicts.byMemberId.size})</span>
+              </button>
+            )}
+
             {members.length > 0 && (
               <button
                 type="button"
@@ -1758,8 +1937,16 @@ on conflict do nothing;`}
               ) : (
                 filteredMembers.map((member) => {
                   const isInfill = member.shift_type.toLowerCase() === "infill";
+                  const stationConflict = stationConflicts.byMemberId.get(member.id);
                   return (
-                    <tr key={member.id} className="hover:bg-slate-50">
+                    <tr
+                      key={member.id}
+                      className={
+                        stationConflict
+                          ? "bg-amber-50/70 hover:bg-amber-50"
+                          : "hover:bg-slate-50"
+                      }
+                    >
                       <td className="px-4 py-2.5 font-mono font-bold text-slate-900">
                         {member.employee.username}
                       </td>
@@ -1768,6 +1955,7 @@ on conflict do nothing;`}
                       </td>
                       <td className="px-4 py-2.5">
                         <input
+                          key={`${member.id}:${member.station ?? ""}`}
                           type="text"
                           defaultValue={member.station ?? ""}
                           onBlur={(e) => handleUpdateStation(member, e.target.value)}
@@ -1775,8 +1963,18 @@ on conflict do nothing;`}
                             if (e.key === "Enter") e.currentTarget.blur();
                           }}
                           placeholder="e.g. ST01"
-                          className="w-28 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-semibold uppercase"
+                          className={`w-28 min-h-[34px] rounded-lg border px-2 font-mono text-xs font-semibold uppercase ${
+                            stationConflict
+                              ? "border-amber-500 bg-amber-50 text-amber-950 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-400/40"
+                              : "border-slate-300 bg-white"
+                          }`}
                         />
+                        {stationConflict && (
+                          <div className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-amber-900">
+                            <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600" />
+                            <span>Same as {stationConflict.otherUsernames.join(", ")}</span>
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5">
                         <span
